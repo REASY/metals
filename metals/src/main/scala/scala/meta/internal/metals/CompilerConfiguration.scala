@@ -62,6 +62,7 @@ class CompilerConfiguration(
     mbtBuild: () => MbtBuild,
     mtags: () => Mtags,
     mbtWorkspaceSymbolProvider: MbtWorkspaceSymbolProvider,
+    isTargetClosureCompiled: BuildTargetIdentifier => Boolean = _ => false,
 )(using ec: ExecutionContextExecutorService, rc: ReportContext) {
 
   private val plugins = new CompilerPlugins()
@@ -274,11 +275,16 @@ class CompilerConfiguration(
           .targetClasspath(buildTargetId, cancelCompilerPromise)
           .getOrElse(Future.successful(Nil))
       } yield {
-        def sourceFiles() = buildTargets
-          .buildTargetTransitiveSources(buildTargetId)
-          .map(_.toNIO)
-          .toSeq
-          .asJava
+        def sourceFiles() =
+          if (isTargetClosureCompiled(buildTargetId)) {
+            ju.Collections.emptyList[Path]()
+          } else {
+            buildTargets
+              .buildTargetTransitiveSources(buildTargetId)
+              .map(_.toNIO)
+              .toSeq
+              .asJava
+          }
         // set wasResolved to avoid races on timeout below
         val classpathSeq = classpath.toAbsoluteClasspath.map(_.toNIO).toSeq
         val result = newCompiler(classpathSeq, () => sourceFiles())
@@ -422,6 +428,10 @@ class CompilerConfiguration(
         search,
         referenceCounter,
         srcFiles,
+        overrideSourcePathMode =
+          if (isTargetClosureCompiled(buildTargetId))
+            Some(SourcePathMode.DISABLED)
+          else None,
       )
         .withBuildTargetName(scalaTarget.displayName)
     }
@@ -572,7 +582,7 @@ class CompilerConfiguration(
       symbolSearch: SymbolSearch,
       referenceCounter: CompletionItemPriority,
       sourcePath: Supplier[ju.List[Path]],
-      overrideSourcePathMode: Option[SourcePathMode] = None,
+      overrideSourcePathMode: Option[SourcePathMode],
   ): PresentationCompiler = {
     val pc = embedded.presentationCompiler(mtags)
 
