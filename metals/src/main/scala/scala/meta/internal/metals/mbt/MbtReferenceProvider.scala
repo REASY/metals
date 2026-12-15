@@ -982,7 +982,7 @@ class MbtReferenceProvider(
         token.checkCanceled()
         val current = docs.filter { doc =>
           doc.uri.toAbsolutePathSafe.exists { path =>
-            contexts.get(path).contains(cacheKey(path, compilerOnly)) &&
+            contexts.get(path).exists(_ == cacheKey(path, compilerOnly)) &&
             isDocValidForPath(doc, path)
           }
         }
@@ -1066,12 +1066,9 @@ class MbtReferenceProvider(
                 }
             } else Nil
           docs ++= unavailableDocs
-          docs ++= result.filter { doc =>
-            doc.uri.toAbsolutePathSafe.exists { path =>
-              contexts(path) == cacheKey(path, compilerOnly) &&
-              isDocValidForPath(doc, path)
-            }
-          }
+          // Failed compiler responses can have a workspace URI. Let the
+          // request-scoped check in admittedDocuments discard unknown paths.
+          docs ++= result
           admittedDocuments()
         }
       }

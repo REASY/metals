@@ -7,6 +7,56 @@ import scala.meta.internal.semanticdb as s
 
 class MbtSemanticdbTextDocumentsSuite
     extends BaseMbtReferenceSuite("mbt-semanticdb-text-documents") {
+  testLSP("scala-3-9-outline-interpolation") {
+    cleanWorkspace()
+    val api = "a/src/main/scala/Api.scala"
+    val failure = "a/src/main/scala/Test.scala"
+    val use = "a/src/main/scala/Use.scala"
+    val files = List(api, failure, use)
+    for {
+      _ <- initialize(
+        s"""|/metals.json
+            |{"a":{"scalaVersion":"3.9.0"}}
+            |/$api
+            |package sample
+            |object Api { def twice(i: Int): Int = i + i }
+            |/$failure
+            |package sample
+            |class Request(val method: String, val uri: String)
+            |class Failure(request: Request, cause: Throwable)
+            |    extends Exception(s"Request: $${request.method} $${request.uri}", cause)
+            |/$use
+            |package sample
+            |object Use { def run(i: Int): List[Int] = List(i).map(Api.twice) }
+            |""".stripMargin
+      )
+      result <- server.semanticdbTextDocuments(files)
+    } yield {
+      val docs = result.documents.asScala.map(d => d.uri -> d).toMap
+      def document(path: String) = docs(server.toPath(path).toURI.toString)
+      assertEquals(
+        docs.keySet.toSet,
+        files.map(server.toPath(_).toURI.toString).toSet,
+      )
+      files.foreach { path =>
+        assertEquals(
+          document(path).generationKind,
+          "BUILD_TARGET_PRESENTATION_COMPILER",
+        )
+      }
+      val symbol = "sample/Api.twice()."
+      assert(
+        document(api).occurrences.asScala.exists(o =>
+          o.symbol == symbol && o.role == "DEFINITION"
+        )
+      )
+      assert(
+        document(use).occurrences.asScala.exists(o =>
+          o.symbol == symbol && o.role == "REFERENCE"
+        )
+      )
+    }
+  }
 
   testLSP("batch-generic-map-overrides-retain-exact-overloaded-contract") {
     cleanWorkspace()

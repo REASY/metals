@@ -21,7 +21,7 @@ import scala.jdk.CollectionConverters.*
 import scala.meta.internal.jpc.SourceJavaFileObject
 import scala.meta.internal.metals.Directories
 import scala.meta.internal.metals.LoggerReportContext
-import scala.meta.internal.metals.MetalsEnrichments.XtensionAbsolutePathBuffers
+import scala.meta.internal.metals.MetalsEnrichments.deleteRecursively
 import scala.meta.internal.metals.ReportContext
 import scala.meta.internal.metals.Sleeper
 import scala.meta.internal.metals.Time
