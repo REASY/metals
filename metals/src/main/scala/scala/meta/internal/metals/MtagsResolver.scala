@@ -130,7 +130,13 @@ object MtagsResolver {
 
       if (hasStablePresentationCompiler(scalaVersion))
         resolve(
-          scalaVersion.stripSuffix("-nonbootstrapped"),
+          // Scala 3.9.0's outline parser crashes on interpolated parent
+          // arguments (scala/scala3#26636). Keep the build target unchanged
+          // and use a fixed presentation compiler for this release only.
+          scalaVersion.stripSuffix("-nonbootstrapped") match {
+            case "3.9.0" => "3.10.1"
+            case version => version
+          },
           original = None,
           resolveType = ResolveType.StablePC,
         )
