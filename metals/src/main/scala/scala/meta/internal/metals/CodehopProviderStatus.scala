@@ -21,6 +21,7 @@ case class CompileTargetsWithStatusParams(
     targets: ju.List[BuildTargetIdentifier],
     maxTargets: Int,
     timeoutMillis: Long,
+    includeDependencies: Boolean = false,
 )
 
 case class CompileTargetWithStatus(
@@ -30,6 +31,23 @@ case class CompileTargetWithStatus(
     realCompilation: Boolean,
     statusCode: Int,
     reason: String,
+    evidence: CompileTargetEvidence = null,
+)
+
+case class CompileTargetEvidence(
+    requested: Boolean,
+    dependencies: ju.List[String],
+    output: CompileTargetOutput,
+)
+
+// Output locations belong to this BSP client. Presence alone never proves
+// that a particular file was compiled or a SemanticDB document is fresh.
+case class CompileTargetOutput(
+    classDirectory: String,
+    classDirectoryPresent: Boolean,
+    semanticdbRoot: String,
+    semanticdbDirectoryPresent: Boolean,
+    scalaVersion: String,
 )
 
 case class CompileTargetsWithStatusResult(
