@@ -242,6 +242,26 @@ class CompilersLspSuite
     } yield ()
   }
 
+  test("close-after-eviction-does-not-create-a-compiler") {
+    cleanWorkspace()
+    val file = "a/src/main/scala/a/A.scala"
+    for {
+      _ <- initialize(
+        s"""/metals.json
+           |{"a": {}}
+           |/$file
+           |package a
+           |object A
+           |""".stripMargin
+      )
+      _ <- server.didOpen(file)
+      _ = server.server.compilers.restartAll()
+      _ = assert(server.server.compilers.jcache.isEmpty)
+      _ <- server.didClose(file)
+      _ = assert(server.server.compilers.jcache.isEmpty)
+    } yield ()
+  }
+
   test("evict-idle-pc") {
     cleanWorkspace()
     for {
@@ -269,7 +289,9 @@ class CompilersLspSuite
         "expected at least one loaded presentation compiler",
       )
       // Advance time past the 30s idle timeout and trigger eviction
-      _ = fakeTime.elapse(31, TimeUnit.SECONDS)
+      _ = fakeTime.elapse(29, TimeUnit.SECONDS)
+      _ = assert(server.server.loadedPresentationCompilerCount() > 0)
+      _ = fakeTime.elapse(2, TimeUnit.SECONDS)
       _ = server.server.evictIdleCompilers()
       _ = assertEquals(
         server.server.loadedPresentationCompilerCount(),

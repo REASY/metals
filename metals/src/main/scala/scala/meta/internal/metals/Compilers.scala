@@ -405,7 +405,7 @@ class Compilers(
     }
 
   def loadedPresentationCompilerCount(): Int =
-    cache.values.count(_.await.isLoaded())
+    cache.values.count(_.current.exists(_.isLoaded()))
 
   override def cancel(): Unit = {
     presentationCompilerCache.invalidateAll()
@@ -448,7 +448,33 @@ class Compilers(
 
   def didClose(path: AbsolutePath): Unit = {
     inFlightDidChange.remove(path).foreach(_.cancel())
-    loadCompiler(path).foreach(_.didClose(path.toNIO.toUri()))
+    if (path.isScalaOrJava) {
+      val worksheet = if (path.isWorksheet) worksheetsCache.get(path) else None
+      val cached = worksheet.orElse {
+        val target = buildTargets.inverseSources(path).orElse {
+          if (path.isJavaFilename)
+            ProtoGeneratedJavaFiles
+              .protoPathFor(workspace, path)
+              .flatMap(buildTargets.inverseSources)
+          else None
+        }
+        target
+          .flatMap { id =>
+            val key =
+              if (path.isJavaFilename)
+                PresentationCompilerKey.JavaBuildTarget(id)
+              else PresentationCompilerKey.ScalaBuildTarget(id)
+            cache.get(key)
+          }
+          .orElse(cache.get(PresentationCompilerKey.Default(path.toLanguage)))
+      }
+      cached
+        .flatMap(_.current)
+        .filter(_.isLoaded())
+        .foreach(
+          _.didClose(path.toNIO.toUri())
+        )
+    }
   }
 
   def didFocus(path: AbsolutePath): Future[Option[List[Diagnostic]]] = {
