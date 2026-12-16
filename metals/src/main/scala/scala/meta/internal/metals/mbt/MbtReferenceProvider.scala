@@ -1,7 +1,8 @@
 package scala.meta.internal.metals.mbt
 
+import java.lang.ref.ReferenceQueue
+import java.lang.ref.WeakReference
 import java.time.Duration
-import java.util.Collections
 import java.util.LinkedHashMap as JLinkedHashMap
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeoutException
@@ -49,6 +50,62 @@ import scala.meta.pc.CancelToken
 import org.eclipse.lsp4j as l
 import org.eclipse.lsp4j.ReferenceParams
 import org.eclipse.lsp4j.jsonrpc.messages.Either as JEither
+
+/**
+ * A document is reusable only for the same live compiler and epoch. Keep
+ * one version per path and mode. A retired compiler must not be rooted by
+ * its documents, even when the configured LRU limit is effectively infinite.
+ */
+private[metals] final class CompilerDocuments[C <: AnyRef](limit: () => Int) {
+  type Slot = (AbsolutePath, Boolean)
+  private val retired = new ReferenceQueue[C]
+  private final class Entry(
+      compiler: C,
+      val slot: Slot,
+      val epoch: String,
+      val document: s.TextDocument,
+  ) extends WeakReference[C](compiler, retired)
+  private val entries = new JLinkedHashMap[Slot, Entry](16, 0.75f, true) {
+    override def removeEldestEntry(
+        eldest: java.util.Map.Entry[Slot, Entry]
+    ): Boolean = size() > limit()
+  }
+
+  private def drain(): Unit = {
+    var ref = retired.poll()
+    while (ref != null) {
+      // Only Entry references are registered with this queue. A delayed
+      // notification must not delete a replacement in the same slot.
+      val entry = ref.asInstanceOf[Entry]
+      entries.remove(entry.slot, entry)
+      ref = retired.poll()
+    }
+  }
+
+  def get(slot: Slot, compiler: C, epoch: String): Option[s.TextDocument] =
+    synchronized {
+      drain()
+      Option(entries.get(slot))
+        .filter(e => (e.get() eq compiler) && e.epoch == epoch)
+        .map(_.document)
+    }
+
+  def put(
+      slot: Slot,
+      compiler: C,
+      epoch: String,
+      document: s.TextDocument,
+  ): WeakReference[C] = synchronized {
+    drain()
+    val entry = new Entry(compiler, slot, epoch, document)
+    entries.put(slot, entry)
+    entry
+  }
+
+  def remove(slot: Slot, entry: WeakReference[C]): Unit = synchronized {
+    entries.remove(slot, entry)
+  }
+}
 
 class MbtReferenceProvider(
     mbt: MbtWorkspaceSymbolProvider,
@@ -895,18 +952,8 @@ class MbtReferenceProvider(
         compilerOnly,
       )
 
-    private val cache: java.util.Map[CacheKey, s.TextDocument] =
-      Collections.synchronizedMap(
-        new JLinkedHashMap[CacheKey, s.TextDocument](
-          16, // initial capacity
-          0.75f, // load factor
-          true, // accessOrder - enables LRU ordering
-        ) {
-          override def removeEldestEntry(
-              eldest: java.util.Map.Entry[CacheKey, s.TextDocument]
-          ): Boolean = size() > maxCacheSize()
-        }
-      )
+    private val cache =
+      new CompilerDocuments[scala.meta.pc.PresentationCompiler](maxCacheSize)
 
     private def admit(
         key: CacheKey,
@@ -914,10 +961,11 @@ class MbtReferenceProvider(
         token: CancelToken,
     ): Unit = {
       token.checkCanceled()
-      if (key._2.nonEmpty && key == cacheKey(key._1, key._3)) {
-        cache.put(key, doc)
+      key._2.filter(_ => key == cacheKey(key._1, key._3)).foreach { context =>
+        val slot = (key._1, key._3)
+        val entry = cache.put(slot, context.compiler, context.epoch, doc)
         if (token.isCanceled()) {
-          cache.remove(key, doc)
+          cache.remove(slot, entry)
           token.checkCanceled()
         }
       }
@@ -990,8 +1038,11 @@ class MbtReferenceProvider(
         s.TextDocuments(documents = current.toSeq.sortBy(_.uri))
       }
       val toIndex = pathsWithMd5.filter { case (path, md5) =>
-        Option(cache.get(contexts(path))) match {
-          case Some(doc) if contexts(path)._2.nonEmpty && doc.md5 == md5 =>
+        val cached = contexts(path)._2.flatMap { context =>
+          cache.get((path, compilerOnly), context.compiler, context.epoch)
+        }
+        cached match {
+          case Some(doc) if doc.md5 == md5 =>
             docs += doc
             false
           case _ =>
