@@ -1532,8 +1532,16 @@ abstract class MetalsLspService(
         params.targets.asScala.forall(t => t != null && t.getUri != null)
       if (!valid) Future.failed(new IllegalArgumentException("INVALID_REQUEST"))
       else {
-        val targets = params.targets.asScala.toList.distinct.sortBy(_.getUri)
         val started = System.nanoTime()
+        val requested = params.targets.asScala.toList.distinct.sortBy(_.getUri)
+        val plan =
+          if (params.includeDependencies)
+            Some(
+              CompileDependencyPlan(requested, params.maxTargets, buildTargets)
+            )
+          else None
+        val targets = plan.fold(requested)(_.order)
+        val failed = scala.collection.mutable.Set.empty[b.BuildTargetIdentifier]
         val budgetNanos = params.timeoutMillis * 1000000L
         def run(
             pending: List[b.BuildTargetIdentifier],
@@ -1548,8 +1556,10 @@ abstract class MetalsLspService(
               if (completed.size >= params.maxTargets)
                 Some("TARGET_BUDGET_OMITTED")
               else if (remaining <= 0) Some("COMPILE_TIMEOUT")
+              else if (plan.exists(_.dependencies(target).exists(failed)))
+                Some("DEPENDENCY_FAILED")
               else if (
-                completed.exists(result =>
+                plan.isEmpty && completed.exists(result =>
                   !result.realCompilation || result.statusCode != b.StatusCode.OK.getValue
                 )
               )
@@ -1567,6 +1577,16 @@ abstract class MetalsLspService(
                 real,
                 code,
                 reason,
+                plan
+                  .map(
+                    _.evidence(
+                      target,
+                      code == b.StatusCode.OK.getValue,
+                      folder,
+                      buildTargets,
+                    )
+                  )
+                  .orNull,
               )
             val next = rejection match {
               case Some(reason) => Future.successful(row(false, 0, reason))
@@ -1604,7 +1624,9 @@ abstract class MetalsLspService(
                         val code = result.getStatusCode
                         val reason =
                           if (code == b.StatusCode.OK) {
-                            markCompiledWithClosure(target)
+                            if (plan.isDefined)
+                              compilers.markTargetCompiled(target)
+                            else markCompiledWithClosure(target)
                             "COMPLETE"
                           } else if (code == b.StatusCode.ERROR) "COMPILE_ERROR"
                           else "COMPILE_CANCELLED"
@@ -1621,7 +1643,22 @@ abstract class MetalsLspService(
                     Future.successful(row(false, 0, "BUILD_SERVER_UNAVAILABLE"))
                 }
             }
-            next.flatMap(status => run(rest, status :: completed))
+            next.flatMap { status =>
+              token.checkCanceled()
+              if (plan.isDefined && status.reason != "COMPLETE") {
+                failed += target
+                compilers.invalidateCompiledTarget(target)
+              }
+              if (
+                plan.isDefined && !Set(
+                  "COMPLETE",
+                  "COMPILE_ERROR",
+                  "DEPENDENCY_FAILED",
+                ).contains(status.reason)
+              )
+                Future.failed(new IllegalStateException(status.reason))
+              else run(rest, status :: completed)
+            }
         }
 
         def attemptBatch(
@@ -1686,18 +1723,21 @@ abstract class MetalsLspService(
         }
 
         val eligible = targets.take(params.maxTargets)
-        val initialBatch = eligible.headOption.flatMap { firstTarget =>
-          val firstServer = buildTargets.buildServerOf(firstTarget)
-          if (firstServer.nonEmpty && !firstServer.exists(_.isMbt)) {
-            val batch = eligible.takeWhile { t =>
-              buildTargets.info(t).nonEmpty && buildTargets.buildServerOf(
-                t
-              ) == firstServer
-            }
-            if (batch.size > 1) Some((batch, firstServer.get))
-            else None
-          } else None
-        }
+        // v2 needs a real status per target, including transitive dependencies.
+        // A successful aggregate compilation cannot stand in for these replies.
+        val initialBatch =
+          eligible.headOption.filter(_ => plan.isEmpty).flatMap { firstTarget =>
+            val firstServer = buildTargets.buildServerOf(firstTarget)
+            if (firstServer.nonEmpty && !firstServer.exists(_.isMbt)) {
+              val batch = eligible.takeWhile { t =>
+                buildTargets.info(t).nonEmpty && buildTargets.buildServerOf(
+                  t
+                ) == firstServer
+              }
+              if (batch.size > 1) Some((batch, firstServer.get))
+              else None
+            } else None
+          }
 
         val compilationExecution = initialBatch match {
           case Some((batchTargets, connection)) =>
@@ -1708,7 +1748,8 @@ abstract class MetalsLspService(
 
         compilationExecution.map { results =>
           CompileTargetsWithStatusResult(
-            "codehop.metals-compile-targets.v1",
+            if (plan.isDefined) "codehop.metals-compile-targets.v2"
+            else "codehop.metals-compile-targets.v1",
             results.asJava,
             results.exists(result =>
               !result.realCompilation || result.statusCode != b.StatusCode.OK.getValue

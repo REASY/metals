@@ -203,4 +203,69 @@ class ScalaCallableEvidenceLspSuite
     } yield ()
   }
 
+  testLSP("compile-dependencies-isolates-failed-branches-and-reports-outputs") {
+    cleanWorkspace()
+    for {
+      _ <- initialize(
+        """|/metals.json
+           |{
+           | "bad": {"scalaVersion":"2.13.18"},
+           | "blocked": {"scalaVersion":"2.13.18","dependsOn":["bad"]},
+           | "app": {"scalaVersion":"2.13.18","dependsOn":["lib"]},
+           | "lib": {"scalaVersion":"2.13.18"}
+           |}
+           |/bad/src/main/scala/Bad.scala
+           |object Bad { val value: Int = "wrong" }
+           |/blocked/src/main/scala/Blocked.scala
+           |object Blocked { val value = Bad.value }
+           |/lib/src/main/scala/Lib.scala
+           |object Lib { def value: Int = 1 }
+           |/app/src/main/scala/App.scala
+           |object App { val value = Lib.value }
+           |""".stripMargin
+      )
+      ids = server.server.buildTargets.all
+        .map(_.getId)
+        .map(id => id.getUri.split("id=").last -> id)
+        .toMap
+      result <- server.fullServer
+        .compileTargetsWithStatus(
+          scala.meta.internal.metals.CompileTargetsWithStatusParams(
+            List(ids("blocked"), ids("app")).asJava,
+            4,
+            60000L,
+            includeDependencies = true,
+          )
+        )
+        .asScala
+    } yield {
+      val rows = result.targets.asScala.toList
+      val byId = rows.map(r => r.uri -> r).toMap
+      assertEquals(result.format, "codehop.metals-compile-targets.v2")
+      assert(result.isIncomplete)
+      assertEquals(rows.size, 4)
+      val lib = byId(ids("lib").getUri)
+      val app = byId(ids("app").getUri)
+      assert(!lib.evidence.requested)
+      assert(app.evidence.requested)
+      assertEquals(app.evidence.dependencies.asScala.toList, List(lib.uri))
+      assert(rows.indexOf(lib) < rows.indexOf(app))
+      assertEquals(lib.reason, "COMPLETE")
+      assertEquals(app.reason, "COMPLETE")
+      assert(lib.evidence.output.classDirectoryPresent)
+      assert(
+        lib.evidence.output.classDirectory != app.evidence.output.classDirectory
+      )
+      assertEquals(byId(ids("bad").getUri).reason, "COMPILE_ERROR")
+      val blocked = byId(ids("blocked").getUri)
+      assertEquals(blocked.reason, "DEPENDENCY_FAILED")
+      assert(!blocked.realCompilation)
+      assert(blocked.evidence.output == null)
+      val compilers = server.headServer.compilers
+      assert(compilers.isTargetClosureCompiled(ids("app")))
+      assert(compilers.isTargetCompiled(ids("lib")))
+      assert(!compilers.isTargetCompiled(ids("bad")))
+      assert(!compilers.isTargetCompiled(ids("blocked")))
+    }
+  }
 }
