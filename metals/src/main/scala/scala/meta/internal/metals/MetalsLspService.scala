@@ -239,6 +239,7 @@ abstract class MetalsLspService(
       () => Some(mbtSymbolSearch),
       workDoneProgress,
       shouldDiscoverMbtClasses = () => discoverMbtClassesFromIndex,
+      discoverBuildTargetClasses = clientConfig.discoverBuildTargetClasses,
     )
 
   /**

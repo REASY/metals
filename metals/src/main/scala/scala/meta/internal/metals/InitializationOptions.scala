@@ -85,6 +85,7 @@ final case class InitializationOptions(
     bspStatusBarProvider: Option[String],
     moduleStatusBarProvider: Option[String],
     definitionIndexStrategy: Option[String],
+    discoverBuildTargetClasses: Option[Boolean] = None,
 ) {
   def doctorFormat: Option[DoctorFormat] =
     doctorProvider.flatMap(DoctorFormat.fromString)
@@ -194,6 +195,8 @@ object InitializationOptions {
         jsonObj.getStringOption("moduleStatusBarProvider"),
       definitionIndexStrategy =
         jsonObj.getStringOption("definitionIndexStrategy"),
+      discoverBuildTargetClasses =
+        jsonObj.getBooleanOption("discoverBuildTargetClasses"),
     )
   }
 
