@@ -71,6 +71,9 @@ final class ClientConfiguration(
       .flatMap(GlobSyntaxConfig.fromString)
       .getOrElse(initialConfig.globSyntax)
 
+  def discoverBuildTargetClasses: Boolean =
+    initializationOptions.discoverBuildTargetClasses.getOrElse(true)
+
   def definitionIndexStrategy(): DefinitionIndexStrategy =
     DefinitionIndexStrategy
       .fromConfigOrFeatureFlag(

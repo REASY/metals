@@ -1,10 +1,12 @@
 package scala.meta.internal.bsp
 
+import scala.collection.mutable
 import scala.concurrent.ExecutionContextExecutorService
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.util.Properties
 
+import scala.meta.internal.builds.MillBuildTool
 import scala.meta.internal.metals.Cancelable
 import scala.meta.internal.metals.ClosableOutputStream
 import scala.meta.internal.metals.DismissedNotifications
@@ -106,13 +108,16 @@ abstract class BspServerConnectionFactory(
       variables ++ credentialEnvVars + ("SCALA_CLI_POWER" -> "true")
 
     scribe.info(s"Running BSP server $args")
+    val stderr = new BspStderrFilter(details.getName)
     val proc = SystemProcess.run(
       args,
       projectDirectory,
       redirectErrorOutput = false,
       allVariables,
       processOut = None,
-      processErr = Some(l => scribe.info("BSP server: " + l)),
+      processErr = Some { line =>
+        if (stderr.shouldLog(line)) scribe.info("BSP server: " + line)
+      },
       discardInput = false,
       threadNamePrefix = s"bsp-${details.getName}",
     )
@@ -143,5 +148,25 @@ abstract class BspServerConnectionFactory(
         finished,
       )
     }
+  }
+}
+
+/**
+ * Mill enumerates the same disabled modules on each BSP evaluation. The
+ *  process has one stderr reader. Keep the first notice per target for this
+ *  connection, without suppressing other output or retaining unbounded input.
+ */
+private[bsp] final class BspStderrFilter(server: String) {
+  private val mill = server == MillBuildTool.bspName
+  private val seen = mutable.HashSet.empty[String]
+  private val prefix = "bsp] BSP disabled for target file:///"
+
+  def shouldLog(line: String): Boolean = {
+    if (
+      !mill || line.length > 1024 || !line.startsWith(prefix) ||
+      line.indexOf(' ', prefix.length) >= 0
+    ) true
+    else if (seen.size < 8192) seen.add(line)
+    else !seen.contains(line)
   }
 }

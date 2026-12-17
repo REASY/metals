@@ -47,6 +47,7 @@ final class BuildTargetClasses(
     mbt: () => Option[MbtWorkspaceSymbolProvider] = () => None,
     workDoneProgress: BaseWorkDoneProgress = EmptyWorkDoneProgress,
     shouldDiscoverMbtClasses: () => Boolean = () => true,
+    discoverBuildTargetClasses: Boolean = true,
 )(using
     val ec: ExecutionContext
 ) extends SemanticdbFeatureProvider {
@@ -73,7 +74,10 @@ final class BuildTargetClasses(
 
   val rebuildIndex: BatchedFunction[b.BuildTargetIdentifier, Unit] =
     BatchedFunction.fromFuture(
-      fetchClasses,
+      // Some BSP servers compile every requested module to enumerate main
+      // and test classes. Headless clients can opt out of this run/debug
+      // index without suppressing source indexing or explicit compilation.
+      if (discoverBuildTargetClasses) fetchClasses else _ => Future.unit,
       "buildTargetClasses",
       default = Some(()),
     )

@@ -390,11 +390,16 @@ object Bill {
     }
     override def buildTargetScalaTestClasses(
         params: ScalaTestClassesParams
-    ): CompletableFuture[ScalaTestClassesResult] =
+    ): CompletableFuture[ScalaTestClassesResult] = {
+      if (Files.isRegularFile(workspace.resolve("trace-classes")))
+        billLog.appendText("trace: test-classes\n")
       Future.successful(new ScalaTestClassesResult(List.empty.asJava)).asJava
+    }
     override def buildTargetScalaMainClasses(
         params: ScalaMainClassesParams
     ): CompletableFuture[ScalaMainClassesResult] = {
+      if (Files.isRegularFile(workspace.resolve("trace-classes")))
+        billLog.appendText("trace: main-classes\n")
       params.getTargets().asScala.toList match {
         case List(break, time) if break.getUri == "break" =>
           sleepBeforePingResponse = Try(Duration(time.getUri)).toOption
