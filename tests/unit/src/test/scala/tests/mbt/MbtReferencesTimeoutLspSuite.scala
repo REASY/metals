@@ -1,6 +1,7 @@
 package tests.mbt
 
 import scala.meta.internal.metals.InitializationOptions
+import scala.meta.internal.metals.MetalsEnrichments.*
 import scala.meta.internal.metals.config.AutoImportBuildKind
 import scala.meta.internal.metals.config.MbtConfig
 import scala.meta.internal.metals.config.UserConfiguration
@@ -37,6 +38,36 @@ class MbtReferencesTimeoutLspSuite
           |}
           |""".stripMargin
     }.mkString
+
+  testLSP("implementation-timeout-includes-unattempted-documents") {
+    cleanWorkspace()
+    val definition = "a/src/main/scala/a/Base.scala"
+    for {
+      _ <- initialize(
+        s"""|/.metals/mbt.json
+            |{}
+            |/$definition
+            |package a
+            |trait Base
+            |/a/src/main/scala/a/Child.scala
+            |package a
+            |class Child extends Base
+            |""".stripMargin
+      )
+      _ <- server.didOpenAndFocus(definition)
+      status <- server.fullServer
+        .implementationWithStatus(
+          server.textDocumentPositionParams(definition, "trait Ba@@se")
+        )
+        .asScala
+    } yield {
+      assert(status.isIncomplete)
+      assert(status.omissionReasons.contains("SEARCH_TIMEOUT"))
+      assertEquals(status.attemptedDocuments, 0)
+      assertEquals(status.completedDocuments, 0)
+      assert(status.omittedDocuments > 0)
+    }
+  }
 
   testLSP("find-refs-incomplete") {
     cleanWorkspace()
