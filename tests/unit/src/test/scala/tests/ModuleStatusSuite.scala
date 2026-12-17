@@ -3,6 +3,7 @@ package tests
 import scala.meta.internal.metals.Icons
 import scala.meta.internal.metals.MetalsServerConfig
 import scala.meta.internal.metals.ModuleStatus
+import scala.meta.internal.metals.Report
 import scala.meta.internal.metals.ServerCommands
 import scala.meta.internal.metals.StatusBarConfig
 import scala.meta.internal.metals.clients.language.MetalsStatusParams
@@ -85,6 +86,17 @@ class ModuleStatusSuite extends BaseLspSuite("bsp-status-suite") {
         .inverseSources(server.toPath(mainPath))
         .get
       _ = assestModuleStatus(ModuleStatus.warnings("a", bt, 1, icons))
+      // The count includes reports with compiler exceptions, even when
+      // only the saved file retains the diagnostic details.
+      _ = server.fullServer.moduleStatus.reportCreated(
+        Report(
+          "compiler-error",
+          "test",
+          new IllegalStateException("compiler diagnostic"),
+          Some(server.toPath(mainPath).toNIO.toUri),
+        )
+      )
+      _ = assestModuleStatus(ModuleStatus.warnings("a", bt, 2, icons))
       // should update on go to reports (clear reports)
       _ <- server.executeCommand(
         ServerCommands.ShowReportsForBuildTarget,

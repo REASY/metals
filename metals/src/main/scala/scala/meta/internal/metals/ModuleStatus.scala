@@ -21,8 +21,10 @@ class ModuleStatus(
     icons: Icons,
 ) extends ReportTracker {
 
-  private val reports =
-    new ConcurrentHashMap[BuildTargetIdentifier, List[Report]]()
+  // Compiler exceptions can retain an entire interactive context. The
+  // status bar only needs counts. The doctor reads the saved reports.
+  private val reportCounts =
+    new ConcurrentHashMap[BuildTargetIdentifier, Integer]()
 
   def onFinishCompileBuildTarget(
       compiled: BuildTargetIdentifier
@@ -65,17 +67,17 @@ class ModuleStatus(
                   )
                 )
               case None =>
-                reports.getOrDefault(buildTarget.id, Nil) match {
-                  case Nil =>
+                reportCounts.getOrDefault(buildTarget.id, 0).intValue() match {
+                  case 0 =>
                     client.metalsStatus(
                       ModuleStatus.ok(buildTarget.displayName, icons)
                     )
-                  case errorReports =>
+                  case count =>
                     client.metalsStatus(
                       ModuleStatus.warnings(
                         buildTarget.displayName,
                         buildTarget.id,
-                        errorReports.size,
+                        count,
                         icons,
                       )
                     )
@@ -93,21 +95,17 @@ class ModuleStatus(
         absPath
       )
     } yield {
-      reports.compute(
+      reportCounts.merge(
         buildTarget,
-        (_, oldReports) =>
-          oldReports match {
-            case null => List(report)
-            case _ => report :: oldReports
-          },
+        1,
+        (count, _) => if (count == Integer.MAX_VALUE) count else count + 1,
       )
       if (focusedPath().contains(absPath)) refresh()
     }
   }
 
   def clearReports(id: BuildTargetIdentifier): Unit = {
-    val removed = reports.remove(id)
-    if (removed != null && removed.nonEmpty) {
+    if (reportCounts.remove(id) != null) {
       refresh()
     }
   }
