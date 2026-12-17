@@ -63,7 +63,13 @@ class BspConnector(
     tables.buildServers.selectedServer() match {
       case None
           if buildTool.exists(_.isBloopInstallProvider) || buildTools.isBloop =>
-        ResolvedBloop
+        // A build tool can support both native BSP and Bloop export.
+        // Respect an installed native server when the user prefers it,
+        // including on reconnect. A saved selection still takes priority.
+        userConfig().preferredBuildServer
+          .filter(name => buildTool.exists(_.buildServerName == name))
+          .flatMap(resolveExplicit)
+          .getOrElse(ResolvedBloop)
       case None => bspServers.resolve()
       case Some(selected) if selected == BloopServers.name =>
         ResolvedBloop
