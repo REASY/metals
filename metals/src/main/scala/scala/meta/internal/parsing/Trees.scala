@@ -214,13 +214,14 @@ final class Trees(
       path: AbsolutePath,
       dialect: Dialect,
   ): Option[Parsed[Tree]] = {
+    val buffered = buffers.get(path)
     for {
-      text <- buffers.get(path).orElse(path.readTextOpt)
+      text <- buffered.orElse(path.readTextOpt)
     } yield
       try {
-        val skipFistShebang =
+        val skipFirstShebang =
           if (text.startsWith("#!")) text.replaceFirst("#!", "//") else text
-        val input = Input.VirtualFile(path.toURI.toString(), skipFistShebang)
+        val input = Input.VirtualFile(path.toURI.toString(), skipFirstShebang)
         val possiblyParsed = if (path.isMill) {
           val ammoniteInput = Input.Ammonite(input)
           ammoniteInput.safeParse[MultiSource](dialect)
@@ -233,7 +234,10 @@ final class Trees(
          */
         possiblyParsed match {
           case err: Parsed.Error =>
-            val tokens = tokenize(path)
+            // Dependency sources often have no open buffer. Check experimental
+            // imports in the exact input that failed, without re-reading it.
+            lazy val tokens =
+              skipFirstShebang.safeTokenize(using dialect).toOption
             input.safeParseWithExperimentalFallback[Source](
               dialect,
               () => tokens,
@@ -242,7 +246,8 @@ final class Trees(
                 tokenized.remove(path)
                 Parsed.Success(tree)
               case _ =>
-                tokens.foreach(tokens => tokenized(path) = tokens)
+                if (buffered.isDefined)
+                  tokens.foreach(tokens => tokenized(path) = tokens)
                 err
             }
           case succes: Parsed.Success[?] =>
