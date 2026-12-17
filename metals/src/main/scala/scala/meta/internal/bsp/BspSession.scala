@@ -38,8 +38,18 @@ case class BspSession(
     })
 
     Future.sequence(imports).map { imports =>
-      lastImported.set(imports)
-      imports
+      // A ProjectRef can export the same URI through both Bloop workspaces.
+      // Use the main connection's output directories and metadata together,
+      // including on re-index from the cached imports.
+      val selected = imports match {
+        case root :: rest if rest.nonEmpty && mainConnectionIsBloop =>
+          val rootUris = root.build.targetUris
+          root :: rest
+            .map(b => b.copy(build = b.build.withoutTargets(rootUris)))
+        case _ => imports
+      }
+      lastImported.set(selected)
+      selected
     }
   }
 

@@ -57,6 +57,48 @@ case class ImportedBuild(
     )
   }
 
+  private[internal] def withoutTargets(uris: Set[String]): ImportedBuild = {
+    def excluded(id: BuildTargetIdentifier): Boolean = uris(id.getUri)
+
+    if (!targetUris.exists(uris)) this
+    else
+      ImportedBuild(
+        new WorkspaceBuildTargetsResult(
+          workspaceBuildTargets.getTargets.asScala
+            .filterNot(t => excluded(t.getId))
+            .asJava
+        ),
+        new ScalacOptionsResult(
+          scalacOptions.getItems.asScala
+            .filterNot(t => excluded(t.getTarget))
+            .asJava
+        ),
+        new JavacOptionsResult(
+          javacOptions.getItems.asScala
+            .filterNot(t => excluded(t.getTarget))
+            .asJava
+        ),
+        new SourcesResult(
+          sources.getItems.asScala.filterNot(t => excluded(t.getTarget)).asJava
+        ),
+        new DependencySourcesResult(
+          dependencySources.getItems.asScala
+            .filterNot(t => excluded(t.getTarget))
+            .asJava
+        ),
+        new WrappedSourcesResult(
+          wrappedSources.getItems.asScala
+            .filterNot(t => excluded(t.getTarget))
+            .asJava
+        ),
+        new DependencyModulesResult(
+          dependencyModules.getItems.asScala
+            .filterNot(t => excluded(t.getTarget))
+            .asJava
+        ),
+      )
+  }
+
   lazy val targetUris: Set[String] =
     workspaceBuildTargets.getTargets.asScala
       .map(_.getId.getUri)
