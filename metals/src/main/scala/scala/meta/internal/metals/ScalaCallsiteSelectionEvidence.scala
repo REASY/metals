@@ -207,6 +207,44 @@ object ScalaCallsiteSelectionEvidence {
     }
   }
 
+  def isMetalsInjectedSemanticdbPluginJar(entry: String): Boolean = {
+    if (entry == null) false
+    else {
+      val norm = entry.replace('\\', '/')
+      val fileName = norm.substring(norm.lastIndexOf('/') + 1)
+      (fileName.startsWith("semanticdb-javac-") && fileName.endsWith(".jar") &&
+        (norm.contains("/bloop/semanticdb/com.sourcegraph.semanticdb-javac.") ||
+          norm.contains("/com/sourcegraph/semanticdb-javac/"))) ||
+      (fileName.startsWith("semanticdb-scalac_") && fileName.endsWith(".jar") &&
+        (norm.contains("/bloop/semanticdb/") || norm.contains("/org/scalameta/semanticdb-scalac_")))
+    }
+  }
+
+  def normalizeCompilerOptionsForHash(options: Seq[String]): Seq[String] = {
+    val out = scala.collection.mutable.ListBuffer.empty[String]
+    val arr = options.toIndexedSeq
+    var i = 0
+    while (i < arr.length) {
+      val opt = arr(i)
+      if (opt == "-Xsemanticdb" || opt == "-Yrangepos") {
+        i += 1
+      } else if (opt == "-sourceroot" || opt == "-semanticdb-target") {
+        i += 2
+      } else if (
+        opt.startsWith("-sourceroot:") ||
+        opt.startsWith("-semanticdb-target:") ||
+        opt.startsWith("-P:semanticdb:") ||
+        (opt.startsWith("-Xplugin:") && opt.contains("semanticdb-scalac"))
+      ) {
+        i += 1
+      } else {
+        out += opt
+        i += 1
+      }
+    }
+    out.toList
+  }
+
   def hashStringList(values: Seq[String]): String = {
     val arr = new JsonArray()
     values.foreach(arr.add)
@@ -214,7 +252,14 @@ object ScalaCallsiteSelectionEvidence {
   }
 
   def hashClasspathEntries(entries: Seq[String]): String =
-    hashStringList(entries.map(normalizeClasspathEntryForHash))
+    hashStringList(
+      entries
+        .map(normalizeClasspathEntryForHash)
+        .filterNot(isMetalsInjectedSemanticdbPluginJar)
+    )
+
+  def hashCompilerOptions(options: Seq[String]): String =
+    hashStringList(normalizeCompilerOptionsForHash(options))
 
   def md5Hex(bytes: Array[Byte]): String = {
     val digest = MessageDigest.getInstance("MD5").digest(bytes)
