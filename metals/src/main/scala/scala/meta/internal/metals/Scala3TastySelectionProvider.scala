@@ -343,7 +343,7 @@ final class Scala3TastySelectionProvider(
                     classpathEntries
                   )
                 val compilerOptionsHash =
-                  ScalaCallsiteSelectionEvidence.hashStringList(compilerOptions)
+                  ScalaCallsiteSelectionEvidence.hashCompilerOptions(compilerOptions)
                 val compilerProduct = ScalaCallsiteSelectionCompilerProduct(
                   buildTargetId = buildTargetId,
                   compilerVersion = scalaVersion,
