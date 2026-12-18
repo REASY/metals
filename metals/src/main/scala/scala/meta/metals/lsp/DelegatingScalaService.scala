@@ -56,6 +56,13 @@ class DelegatingScalaService(
   ] =
     underlying.scalaConstructorEvidence(params)
 
+  override def scalaCallsiteSelectionEvidence(
+      params: scala.meta.internal.metals.ScalaCallsiteSelectionParams
+  ): CompletableFuture[
+    scala.meta.internal.metals.ScalaCallsiteSelectionResult
+  ] =
+    underlying.scalaCallsiteSelectionEvidence(params)
+
   override def javaCompiledOrigins(
       params: scala.meta.internal.metals.JavaReceiverTypesParams
   ): CompletableFuture[com.google.gson.JsonObject] =

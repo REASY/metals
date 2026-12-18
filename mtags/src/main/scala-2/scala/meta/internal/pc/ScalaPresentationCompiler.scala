@@ -804,6 +804,42 @@ case class ScalaPresentationCompiler(
       else evidence
     }(params.toQueryContext)
 
+  override def scalaCallsiteSelectionEvidenceJson(
+      params: VirtualFileParams,
+      positions: ju.List[org.eclipse.lsp4j.Position]
+  ): CompletableFuture[String] =
+    compilerAccess.withInterruptableCompiler(
+      "",
+      params.token()
+    ) { pc =>
+      val compiler = pc.compiler(params)
+      val sourceFile = MetalsSourceFile.file(params.uri().toString())
+      val previouslyLoaded =
+        compiler.unitOfFile.contains(sourceFile) ||
+          compiler.PruneLateSourcesComponent.loadedFromSource.contains(
+            sourceFile
+          )
+      def isolatedEvidence(): String = {
+        val isolated = newCompiler()
+        try
+          new ScalaCallsiteSelectionProvider(
+            isolated,
+            params,
+            positions
+          ).evidenceJson()
+        finally isolated.askShutdown()
+      }
+      val evidenceJson =
+        new ScalaCallsiteSelectionProvider(
+          compiler,
+          params,
+          positions
+        ).evidenceJson()
+      if (previouslyLoaded && evidenceJson.contains("\"COMPILER_ERROR\""))
+        isolatedEvidence()
+      else evidenceJson
+    }(params.toQueryContext)
+
   /**
    * Process a sequence of files with the given provider, respecting the timeout.
    * Returns the processed documents.

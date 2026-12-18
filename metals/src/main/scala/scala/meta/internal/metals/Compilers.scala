@@ -18,6 +18,7 @@ import scala.concurrent.duration.FiniteDuration
 import scala.meta as m
 import scala.util.Failure
 import scala.util.Success
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import scala.meta.infra.Event
@@ -407,11 +408,15 @@ class Compilers(
   def loadedPresentationCompilerCount(): Int =
     cache.values.count(_.current.exists(_.isLoaded()))
 
+  private val scala3TastySelectionProvider =
+    new Scala3TastySelectionProvider(workspace)
+
   override def cancel(): Unit = {
     presentationCompilerCache.invalidateAll()
     presentationCompilerWorksheetsCache.invalidateAll()
     worksheetsDigests.clear()
     outlineFilesProvider.clear()
+    scala3TastySelectionProvider.cancel()
   }
 
   def restartAll(): Unit = {
@@ -2878,6 +2883,560 @@ class Compilers(
             )
         }
       })
+    }
+  }
+
+  /**
+   * Bounded demand-driven callsite selection evidence (codehop.metals-callsite-selection.v1).
+   * Dispatches strictly to the owning build target:
+   * - Scala 3 targets: compiled `.tasty` products via `Scala3TastySelectionProvider`
+   * - Scala 2 targets: target-scoped `ScalaPresentationCompiler` (no fallback compiler)
+   */
+  def scalaCallsiteSelectionEvidence(
+      params: ScalaCallsiteSelectionParams,
+      cancelToken: CancelToken,
+  ): Future[ScalaCallsiteSelectionResult] = {
+    ScalaCallsiteSelectionEvidence.validate(params) match {
+      case Left(reason) =>
+        return Future.successful(
+          ScalaCallsiteSelectionEvidence.invalidRequest(params, reason)
+        )
+      case Right(limits) =>
+        val targetId = new BuildTargetIdentifier(params.buildTargetId)
+        buildTargets.scalaTarget(targetId) match {
+          case None =>
+            Future.successful(
+              ScalaCallsiteSelectionEvidence.failure(
+                buildTargetId = params.buildTargetId,
+                scalaVersion = "",
+                platform = "jvm",
+                producerKind =
+                  ScalaCallsiteSelectionEvidence.ProducerUnavailable,
+                status = "TARGET_UNAVAILABLE",
+                reason = "BUILD_TARGET_NOT_FOUND",
+              )
+            )
+          case Some(scalaTarget) =>
+            val scalaVersion = scalaTarget.scalaVersion
+            val platform = ScalaCallsiteSelectionEvidence.platformName(
+              scalaTarget.scalaPlatform
+            )
+            val isScala3 = ScalaVersions.isScala3Version(scalaVersion)
+            val isScala2 = scalaVersion.startsWith("2.")
+            if (!isScala3 && !isScala2) {
+              return Future.successful(
+                ScalaCallsiteSelectionEvidence.failure(
+                  buildTargetId = params.buildTargetId,
+                  scalaVersion = scalaVersion,
+                  platform = platform,
+                  producerKind =
+                    ScalaCallsiteSelectionEvidence.ProducerUnavailable,
+                  status = "UNSUPPORTED_COMPILER_VERSION",
+                  reason = s"UNSUPPORTED_SCALA_VERSION:$scalaVersion",
+                )
+              )
+            }
+
+            val producerKind =
+              if (isScala3)
+                ScalaCallsiteSelectionEvidence.ProducerCompiledTypedTree
+              else
+                ScalaCallsiteSelectionEvidence.ProducerPresentationCompiler
+
+            val docRequests = params.documents.asScala.toSeq
+            val deadlineNanos =
+              System.nanoTime() + limits.timeoutMs.toLong * 1000000L
+
+            // Verify target membership and on-disk frozen source digests upfront.
+            sealed trait VerifiedDoc
+            final case class ReadyDoc(
+                req: ScalaCallsiteSelectionDocumentRequest,
+                path: AbsolutePath,
+                text: String,
+                md5: String,
+                sha256: String,
+            ) extends VerifiedDoc
+            final case class FailedDoc(
+                result: ScalaCallsiteSelectionDocumentResult
+            ) extends VerifiedDoc
+
+            val checkedDocs: Seq[VerifiedDoc] = docRequests.map { docReq =>
+              val path = docReq.uri.toAbsolutePath
+              if (!buildTargets.inverseSourcesAll(path).contains(targetId)) {
+                FailedDoc(
+                  ScalaCallsiteSelectionEvidence.unavailableDocument(
+                    docReq,
+                    "UNAVAILABLE",
+                    "BUILD_TARGET_MISMATCH",
+                  )
+                )
+              } else if (!path.isFile) {
+                FailedDoc(
+                  ScalaCallsiteSelectionEvidence.unavailableDocument(
+                    docReq,
+                    "UNAVAILABLE",
+                    "SOURCE_UNAVAILABLE",
+                  )
+                )
+              } else {
+                val sizeTry = Try(java.nio.file.Files.size(path.toNIO))
+                if (
+                  sizeTry.isFailure || sizeTry.get > ScalaCallsiteSelectionEvidence.MaxSourceBytes
+                ) {
+                  FailedDoc(
+                    ScalaCallsiteSelectionEvidence.unavailableDocument(
+                      docReq,
+                      "UNAVAILABLE",
+                      "SOURCE_BOUND",
+                    )
+                  )
+                } else {
+                  Try(java.nio.file.Files.readAllBytes(path.toNIO)).toOption match {
+                    case None =>
+                      FailedDoc(
+                        ScalaCallsiteSelectionEvidence.unavailableDocument(
+                          docReq,
+                          "UNAVAILABLE",
+                          "SOURCE_READ_ERROR",
+                        )
+                      )
+                    case Some(bytes) =>
+                      val actualMd5 =
+                        ScalaCallsiteSelectionEvidence.md5Hex(bytes)
+                      val actualSha256 =
+                        ScalaCallsiteSelectionEvidence.sha256Prefixed(bytes)
+                      val expectedSha =
+                        ScalaCallsiteSelectionEvidence.normalizeSha256(
+                          docReq.sourceSha256
+                        )
+                      if (
+                        !docReq.md5.equalsIgnoreCase(actualMd5) ||
+                        !expectedSha.contains(actualSha256)
+                      ) {
+                        FailedDoc(
+                          ScalaCallsiteSelectionEvidence.unavailableDocument(
+                            docReq,
+                            "UNAVAILABLE",
+                            "SOURCE_DIGEST_MISMATCH",
+                            Some(actualMd5),
+                            Some(actualSha256),
+                          )
+                        )
+                      } else {
+                        val text = new String(
+                          bytes,
+                          java.nio.charset.StandardCharsets.UTF_8,
+                        )
+                        ReadyDoc(docReq, path, text, actualMd5, actualSha256)
+                      }
+                  }
+                }
+              }
+            }
+
+            if (isScala3) {
+              val cpFuture: Future[List[String]] =
+                buildTargets
+                  .targetClasspath(targetId, Promise[Unit]())
+                  .getOrElse(Future.successful(scalaTarget.classpath.getOrElse(Nil)))
+              cpFuture.flatMap { cpRaw =>
+                cancelToken.checkCanceled()
+                val rawClasspath =
+                  Option(scalaTarget.scalac.getClasspath())
+                    .map(_.asScala.toList)
+                    .filter(_.nonEmpty)
+                    .getOrElse(cpRaw)
+                val classpathEntries = rawClasspath.map { entry =>
+                  Scala3TastySelectionProvider
+                    .resolveJarUriOrPath(entry)
+                    .map(_.toAbsolutePath.normalize().toString)
+                    .getOrElse(entry)
+                }
+                val compilerJars = Option(scalaTarget.scalaInfo.getJars())
+                  .map(
+                    _.asScala.toSeq.flatMap(
+                      Scala3TastySelectionProvider.resolveJarUriOrPath
+                    )
+                  )
+                  .getOrElse(Seq.empty)
+                val outputRootOpt =
+                  Option(scalaTarget.classDirectory)
+                    .filter(_.nonEmpty)
+                    .flatMap(d => Try(d.toAbsolutePath.toNIO).toOption)
+                val targetBaseDir =
+                  Option(scalaTarget.baseDirectory)
+                    .filter(_.nonEmpty)
+                    .flatMap(d => Try(d.toAbsolutePath.toNIO).toOption)
+
+                val docFutures = checkedDocs.map {
+                  case FailedDoc(res) => Future.successful(res)
+                  case ReadyDoc(req, path, text, md5, sha256) =>
+                    val remainingMs =
+                      math.max(0L, (deadlineNanos - System.nanoTime()) / 1000000L)
+                    if (remainingMs <= 0L) {
+                      Future.successful(
+                        ScalaCallsiteSelectionEvidence.unavailableDocument(
+                          req,
+                          "TIMEOUT",
+                          "CALLSITE_SELECTION_TIMEOUT",
+                          Some(md5),
+                          Some(sha256),
+                        )
+                      )
+                    } else
+                      outputRootOpt match {
+                        case None =>
+                          Future.successful(
+                            ScalaCallsiteSelectionEvidence.unavailableDocument(
+                              req,
+                              "PRODUCT_ABSENT",
+                              "OUTPUT_ROOT_UNAVAILABLE",
+                              Some(md5),
+                              Some(sha256),
+                            )
+                          )
+                        case Some(outRoot) =>
+                          val docLimits = limits.copy(
+                            timeoutMs = math.min(
+                              limits.timeoutMs.toLong,
+                              remainingMs,
+                            ).toInt
+                          )
+                          scala3TastySelectionProvider.inspectDocument(
+                            docReq = req,
+                            docAbsPath = path,
+                            sourceText = text,
+                            verifiedMd5 = md5,
+                            verifiedSha256 = sha256,
+                            buildTargetId = params.buildTargetId,
+                            scalaVersion = scalaVersion,
+                            platform = platform,
+                            compilerJars = compilerJars,
+                            classpathEntries = classpathEntries,
+                            compilerOptions = scalaTarget.options,
+                            outputRootPath = outRoot,
+                            targetBaseDir = targetBaseDir,
+                            limits = docLimits,
+                            cancelToken = cancelToken,
+                          )
+                      }
+                }
+
+                Future.sequence(docFutures).map { docs =>
+                  cancelToken.checkCanceled()
+                  ScalaCallsiteSelectionEvidence.bounded(
+                    ScalaCallsiteSelectionResult(
+                      format = ScalaCallsiteSelectionEvidence.FormatVersion,
+                      buildTargetId = params.buildTargetId,
+                      scalaVersion = scalaVersion,
+                      platform = platform,
+                      producerKind = producerKind,
+                      status = "AVAILABLE",
+                      reason = "",
+                      documents = docs.asJava,
+                    )
+                  )
+                }
+              }
+            } else {
+              // Scala 2 dedicated batch-scoped PresentationCompiler (isolated from interactive jcache;
+              // processes documents sequentially under the batch deadline and shuts down in finally).
+              buildTargets.targetClasspath(targetId, Promise[Unit]()) match {
+                case None =>
+                  Future.successful(
+                    ScalaCallsiteSelectionEvidence.failure(
+                      buildTargetId = params.buildTargetId,
+                      scalaVersion = scalaVersion,
+                      platform = platform,
+                      producerKind = producerKind,
+                      status = "TARGET_UNAVAILABLE",
+                      reason = "BUILD_TARGET_CLASSPATH_UNAVAILABLE",
+                    )
+                  )
+                case Some(cpFuture) =>
+                  cpFuture.flatMap { cpRaw =>
+                    cancelToken.checkCanceled()
+                    val hasReadyDoc = checkedDocs.exists(_.isInstanceOf[ReadyDoc])
+                    if (!hasReadyDoc) {
+                      val docs = checkedDocs.collect { case FailedDoc(r) => r }
+                      Future.successful(
+                        ScalaCallsiteSelectionEvidence.bounded(
+                          ScalaCallsiteSelectionResult(
+                            format = ScalaCallsiteSelectionEvidence.FormatVersion,
+                            buildTargetId = params.buildTargetId,
+                            scalaVersion = scalaVersion,
+                            platform = platform,
+                            producerKind = producerKind,
+                            status = "AVAILABLE",
+                            reason = "",
+                            documents = docs.asJava,
+                          )
+                        )
+                      )
+                    } else {
+                      val rawClasspath =
+                        Option(scalaTarget.scalac.getClasspath())
+                          .map(_.asScala.toList)
+                          .filter(_.nonEmpty)
+                          .getOrElse(cpRaw)
+                      val classpathEntries = rawClasspath.map { entry =>
+                        Scala3TastySelectionProvider
+                          .resolveJarUriOrPath(entry)
+                          .map(_.toAbsolutePath.normalize().toString)
+                          .getOrElse(entry)
+                      }
+                      val wsRoot =
+                        workspace.toNIO.toAbsolutePath.normalize().toString
+                      val outRoot = Option(scalaTarget.classDirectory)
+                        .filter(_.nonEmpty)
+                        .flatMap(d =>
+                          Try(
+                            d.toAbsolutePath.toNIO
+                              .toAbsolutePath
+                              .normalize()
+                              .toString
+                          ).toOption
+                        )
+                        .getOrElse("")
+                      val workspaceClassDirs =
+                        Scala3TastySelectionProvider.collectWorkspaceClassDirs(
+                          outRoot,
+                          classpathEntries,
+                          wsRoot,
+                        )
+
+                      val dedicatedLazyOpt =
+                        withKeyAndDefault(targetId) { case (_, getCompiler) =>
+                          Some(getCompiler())
+                        }
+
+                      dedicatedLazyOpt match {
+                        case None =>
+                          Future.successful(
+                            ScalaCallsiteSelectionEvidence.failure(
+                              buildTargetId = params.buildTargetId,
+                              scalaVersion = scalaVersion,
+                              platform = platform,
+                              producerKind = producerKind,
+                              status = "TARGET_UNAVAILABLE",
+                              reason = "BUILD_COMPILER_UNAVAILABLE",
+                            )
+                          )
+                        case Some(lazyPc) =>
+                          val initRemainingMs = math.max(
+                            1L,
+                            (deadlineNanos - System.nanoTime()) / 1000000L,
+                          )
+                          val initTimeout = scala.concurrent.duration.Duration(
+                            math.min(
+                              initRemainingMs,
+                              scala.concurrent.duration
+                                .Duration(
+                                  config.initialConfig.compilers.timeoutDelay,
+                                  config.initialConfig.compilers.timeoutUnit,
+                                )
+                                .toMillis,
+                            ),
+                            java.util.concurrent.TimeUnit.MILLISECONDS,
+                          )
+                          val pcOpt =
+                            try Option(lazyPc.awaitBuildTargetCompiler(initTimeout))
+                            catch {
+                              case NonFatal(e) =>
+                                lazyPc.shutdown()
+                                scribe.warn(
+                                  s"Dedicated Scala 2 callsite PC failed to initialize for ${params.buildTargetId}",
+                                  e,
+                                )
+                                None
+                            }
+
+                          pcOpt match {
+                            case None =>
+                              lazyPc.shutdown()
+                              Future.successful(
+                                ScalaCallsiteSelectionEvidence.failure(
+                                  buildTargetId = params.buildTargetId,
+                                  scalaVersion = scalaVersion,
+                                  platform = platform,
+                                  producerKind = producerKind,
+                                  status = "TARGET_UNAVAILABLE",
+                                  reason = "BUILD_COMPILER_UNAVAILABLE",
+                                )
+                              )
+                            case Some(pc) =>
+                              val batchFuture = checkedDocs.foldLeft(
+                                Future.successful(
+                                  Vector.empty[
+                                    ScalaCallsiteSelectionDocumentResult
+                                  ]
+                                )
+                              ) { (accFuture, item) =>
+                                accFuture.flatMap { acc =>
+                                  item match {
+                                    case FailedDoc(res) =>
+                                      Future.successful(acc :+ res)
+                                    case ReadyDoc(req, path, text, md5, sha256) =>
+                                      val remainingMs =
+                                        (deadlineNanos - System.nanoTime()) / 1000000L
+                                      if (remainingMs <= 0L) {
+                                        Future.successful(
+                                          acc :+ ScalaCallsiteSelectionEvidence
+                                            .unavailableDocument(
+                                              req,
+                                              "TIMEOUT",
+                                              "CALLSITE_SELECTION_TIMEOUT",
+                                              Some(md5),
+                                              Some(sha256),
+                                            )
+                                        )
+                                      } else {
+                                        val timeoutCancel =
+                                          new java.util.concurrent.CompletableFuture[
+                                            java.lang.Boolean
+                                          ]()
+                                        cancelToken.onCancel().thenAccept {
+                                          canceled =>
+                                            if (
+                                              canceled == java.lang.Boolean.TRUE
+                                            )
+                                              timeoutCancel.complete(
+                                                java.lang.Boolean.TRUE
+                                              )
+                                        }
+                                        val timer = sh.schedule(
+                                          new Runnable {
+                                            override def run(): Unit = {
+                                              timeoutCancel.complete(
+                                                java.lang.Boolean.TRUE
+                                              )
+                                            }
+                                          },
+                                          remainingMs,
+                                          java.util.concurrent.TimeUnit.MILLISECONDS,
+                                        )
+                                        val boundedToken = new CancelToken {
+                                          override def onCancel()
+                                              : java.util.concurrent.CompletionStage[
+                                                java.lang.Boolean
+                                              ] = timeoutCancel
+                                          override def checkCanceled(): Unit = {
+                                            cancelToken.checkCanceled()
+                                            if (
+                                              timeoutCancel.isDone &&
+                                              timeoutCancel.getNow(
+                                                java.lang.Boolean.FALSE
+                                              ) == java.lang.Boolean.TRUE
+                                            ) {
+                                              throw new java.util.concurrent.CancellationException(
+                                                "CALLSITE_SELECTION_TIMEOUT"
+                                              )
+                                            }
+                                          }
+                                        }
+                                        val pcFuture =
+                                          pc.scalaCallsiteSelectionEvidenceJson(
+                                            CompilerVirtualFileParams(
+                                              path.toURI,
+                                              text,
+                                              token = boundedToken,
+                                            ),
+                                            req.positions,
+                                          )
+                                        pcFuture
+                                          .orTimeout(
+                                            remainingMs,
+                                            java.util.concurrent.TimeUnit.MILLISECONDS,
+                                          )
+                                          .asScala
+                                          .map { json =>
+                                            timer.cancel(false)
+                                            acc :+ ScalaCallsiteSelectionEvidence
+                                              .parseDocumentPayloadJson(
+                                                json = json,
+                                                docReq = req,
+                                                verifiedMd5 = md5,
+                                                verifiedSha256 = sha256,
+                                                compilerProduct = null,
+                                                workspaceRoot = Some(wsRoot),
+                                                workspaceClassDirs =
+                                                  workspaceClassDirs,
+                                                platform = platform,
+                                              )
+                                          }
+                                          .recover {
+                                            case _: java.util.concurrent.TimeoutException =>
+                                              timer.cancel(false)
+                                              timeoutCancel.complete(
+                                                java.lang.Boolean.TRUE
+                                              )
+                                              acc :+ ScalaCallsiteSelectionEvidence
+                                                .unavailableDocument(
+                                                  req,
+                                                  "TIMEOUT",
+                                                  "CALLSITE_SELECTION_TIMEOUT",
+                                                  Some(md5),
+                                                  Some(sha256),
+                                                )
+                                            case _: java.util.concurrent.CancellationException
+                                                if timeoutCancel.isDone =>
+                                              timer.cancel(false)
+                                              acc :+ ScalaCallsiteSelectionEvidence
+                                                .unavailableDocument(
+                                                  req,
+                                                  "TIMEOUT",
+                                                  "CALLSITE_SELECTION_TIMEOUT",
+                                                  Some(md5),
+                                                  Some(sha256),
+                                                )
+                                            case NonFatal(e) =>
+                                              timer.cancel(false)
+                                              scribe.warn(
+                                                s"Scala 2 callsite selection failed for ${req.uri}",
+                                                e,
+                                              )
+                                              acc :+ ScalaCallsiteSelectionEvidence
+                                                .unavailableDocument(
+                                                  req,
+                                                  "UNAVAILABLE",
+                                                  s"PC_ERROR:${e.getClass.getSimpleName}",
+                                                  Some(md5),
+                                                  Some(sha256),
+                                                )
+                                          }
+                                      }
+                                  }
+                                }
+                              }
+
+                              batchFuture
+                                .andThen { case _ =>
+                                  Try(pc.shutdown())
+                                  Try(lazyPc.shutdown())
+                                }
+                                .map { docs =>
+                                  cancelToken.checkCanceled()
+                                  ScalaCallsiteSelectionEvidence.bounded(
+                                    ScalaCallsiteSelectionResult(
+                                      format =
+                                        ScalaCallsiteSelectionEvidence.FormatVersion,
+                                      buildTargetId = params.buildTargetId,
+                                      scalaVersion = scalaVersion,
+                                      platform = platform,
+                                      producerKind = producerKind,
+                                      status = "AVAILABLE",
+                                      reason = "",
+                                      documents = docs.asJava,
+                                    )
+                                  )
+                                }
+                          }
+                      }
+                    }
+                  }
+              }
+            }
+        }
     }
   }
 

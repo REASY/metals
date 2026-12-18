@@ -52,6 +52,13 @@ trait MetalsService {
     scala.meta.internal.metals.ScalaConstructorEvidenceResult
   ]
 
+  @JsonRequest("metals/scalaCallsiteSelectionEvidence")
+  def scalaCallsiteSelectionEvidence(
+      params: scala.meta.internal.metals.ScalaCallsiteSelectionParams
+  ): CompletableFuture[
+    scala.meta.internal.metals.ScalaCallsiteSelectionResult
+  ]
+
   @JsonRequest("metals/javaCompiledOrigins")
   def javaCompiledOrigins(
       params: scala.meta.internal.metals.JavaReceiverTypesParams

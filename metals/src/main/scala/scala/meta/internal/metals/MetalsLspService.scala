@@ -2092,6 +2092,19 @@ abstract class MetalsLspService(
       }
     }
 
+  def scalaCallsiteSelectionEvidence(
+      params: ScalaCallsiteSelectionParams,
+      token: scala.meta.pc.CancelToken,
+  ): Future[ScalaCallsiteSelectionResult] =
+    ScalaCallsiteSelectionEvidence.validate(params) match {
+      case Left(reason) =>
+        Future.successful(
+          ScalaCallsiteSelectionEvidence.invalidRequest(params, reason)
+        )
+      case Right(_) =>
+        compilers.scalaCallsiteSelectionEvidence(params, token)
+    }
+
   private def getSortedLocations(referencesResult: List[ReferencesResult]) =
     referencesResult
       .flatMap(_.locations)

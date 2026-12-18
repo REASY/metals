@@ -812,6 +812,7 @@ lazy val metals = project
       "org.playframework.twirl" %% "twirl-compiler" % "2.0.9",
     ),
     Compile / resourceGenerators += packageJavaHeaderCompiler,
+    Compile / resourceGenerators += packageScala3TastyBridge,
     Compile / resourceGenerators += Def.task {
       val file =
         (Compile / managedResourceDirectories).value.head / "META-INF" / "metals-required-vm-options.txt"
@@ -1141,6 +1142,31 @@ lazy val packageJavaHeaderCompiler = Def.task {
   Seq(file)
 }
 
+// Self-contained Scala 3.3.9-compiled TASTy inspection bridge with zero runtime
+// dependencies, packaged as a resource JAR for isolated per-target loading across
+// Scala 3.3.9, 3.7.4, 3.9.0, and newer Scala 3 compilers.
+lazy val `scala3-tasty-bridge` = project
+  .in(file("scala3-tasty-bridge"))
+  .settings(
+    moduleName := "scala3-tasty-bridge",
+    scalaVersion := "3.3.9",
+    crossScalaVersions := Seq("3.3.9"),
+    publish / skip := true,
+    Compile / doc / sources := Seq.empty,
+    scalacOptions ++= List("-Xtarget:17", "-deprecation", "-unchecked"),
+    libraryDependencies += "org.scala-lang" %% "scala3-compiler" % "3.3.9" % Provided,
+  )
+  .disablePlugins(ScalafixPlugin)
+
+lazy val packageScala3TastyBridge = Def.task {
+  val bridgeJar =
+    (`scala3-tasty-bridge` / Compile / Keys.`package`).value
+  val file =
+    (Compile / managedResourceDirectories).value.head / "scala3-tasty-bridge.jar"
+  IO.copyFile(bridgeJar, file)
+  Seq(file)
+}
+
 lazy val javapc = project
   .in(file("tests/javapc"))
   .settings(
@@ -1151,6 +1177,7 @@ lazy val javapc = project
       "com.outr" %% "scribe-slf4j2" % V.scribe,
     ),
     Compile / resourceGenerators += packageJavaHeaderCompiler,
+    Compile / resourceGenerators += packageScala3TastyBridge,
     scala3With213Mtags,
   )
   .dependsOn(mtest, `mtags-java`)

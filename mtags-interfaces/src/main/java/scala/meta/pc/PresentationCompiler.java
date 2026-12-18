@@ -17,6 +17,7 @@ import org.eclipse.lsp4j.Diagnostic;
 import org.eclipse.lsp4j.DocumentHighlight;
 import org.eclipse.lsp4j.InlayHint;
 import org.eclipse.lsp4j.InlineValue;
+import org.eclipse.lsp4j.Position;
 import org.eclipse.lsp4j.Range;
 import org.eclipse.lsp4j.SelectionRange;
 import org.eclipse.lsp4j.SignatureHelp;
@@ -227,6 +228,15 @@ public abstract class PresentationCompiler {
       VirtualFileParams params) {
     return CompletableFuture.completedFuture(
         ScalaConstructorEvidence.unavailable(params.uri().toString(), "", "UNSUPPORTED_COMPILER"));
+  }
+
+  /**
+   * Bounded demand-driven callsite selection evidence encoded as JSON
+   * (codehop.metals-callsite-selection.v1 document payload).
+   */
+  public CompletableFuture<String> scalaCallsiteSelectionEvidenceJson(
+      VirtualFileParams params, List<Position> positions) {
+    return CompletableFuture.completedFuture("");
   }
 
   /**
