@@ -1060,6 +1060,38 @@ class WorkspaceLspService(
       }
     }
 
+  override def scalaCallsiteSelectionEvidence(
+      params: ScalaCallsiteSelectionParams
+  ): CompletableFuture[ScalaCallsiteSelectionResult] =
+    ScalaCallsiteSelectionEvidence.validate(params) match {
+      case Left(reason) =>
+        CompletableFuture.completedFuture(
+          ScalaCallsiteSelectionEvidence.invalidRequest(params, reason)
+        )
+      case Right(_) =>
+        val targetId = new ch.epfl.scala.bsp4j.BuildTargetIdentifier(
+          params.buildTargetId
+        )
+        folderServices.find(_.buildTargets.scalaTarget(targetId).nonEmpty) match {
+          case None =>
+            CompletableFuture.completedFuture(
+              ScalaCallsiteSelectionEvidence.failure(
+                buildTargetId = params.buildTargetId,
+                scalaVersion = "",
+                platform = "jvm",
+                producerKind =
+                  ScalaCallsiteSelectionEvidence.ProducerUnavailable,
+                status = "TARGET_UNAVAILABLE",
+                reason = "BUILD_TARGET_NOT_FOUND",
+              )
+            )
+          case Some(service) =>
+            CancelTokens.future { token =>
+              service.scalaCallsiteSelectionEvidence(params, token)
+            }
+        }
+    }
+
   override def didCancelWorkDoneProgress(
       params: lsp4j.WorkDoneProgressCancelParams
   ): Unit = workDoneProgress.canceled(params.getToken())
