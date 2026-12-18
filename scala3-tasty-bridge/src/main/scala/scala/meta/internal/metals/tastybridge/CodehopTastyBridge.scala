@@ -2,12 +2,14 @@ package scala.meta.internal.metals.tastybridge
 
 import java.io.File
 import java.util.IdentityHashMap
+import java.util.zip.ZipFile
 import scala.collection.mutable
 import dotty.tools.dotc.Compiler
 import dotty.tools.dotc.Driver
 import dotty.tools.dotc.core.Contexts.Context
 import dotty.tools.dotc.core.Phases.Phase
 import dotty.tools.dotc.core.Symbols
+import dotty.tools.dotc.core.TypeErasure
 import dotty.tools.dotc.core.Types
 import dotty.tools.dotc.ast.tpd
 import dotty.tools.dotc.fromtasty.ReadTasty
@@ -272,20 +274,276 @@ object CodehopTastyBridge {
           }
         }
 
+        def classSymToJvmDesc(sym: Symbols.Symbol, isReturn: Boolean): Option[String] = {
+          val defn = ctx.definitions
+          if (sym == null || !sym.exists || !sym.isClass) None
+          else if (sym eq defn.UnitClass) Some(if (isReturn) "V" else "Lscala/runtime/BoxedUnit;")
+          else if (sym eq defn.BooleanClass) Some("Z")
+          else if (sym eq defn.ByteClass) Some("B")
+          else if (sym eq defn.ShortClass) Some("S")
+          else if (sym eq defn.CharClass) Some("C")
+          else if (sym eq defn.IntClass) Some("I")
+          else if (sym eq defn.LongClass) Some("J")
+          else if (sym eq defn.FloatClass) Some("F")
+          else if (sym eq defn.DoubleClass) Some("D")
+          else if (
+            (sym eq defn.AnyClass) ||
+            (sym eq defn.MatchableClass) ||
+            (sym eq defn.AnyValClass) ||
+            (sym eq defn.ObjectClass)
+          ) Some("Ljava/lang/Object;")
+          else if (sym eq defn.NothingClass) Some("Lscala/runtime/Nothing$;")
+          else if (sym eq defn.NullClass) Some("Lscala/runtime/Null$;")
+          else if (sym eq defn.BoxedUnitClass) Some("Lscala/runtime/BoxedUnit;")
+          else {
+            jvmInternalName(sym.asInstanceOf[Symbol]).filter(_.nonEmpty).map(n => s"L$n;")
+          }
+        }
+
+        def flattenMethodType(tpe: Types.Type): (List[Types.Type], Types.Type, Boolean) = {
+          val params = mutable.ListBuffer.empty[Types.Type]
+          var cur = tpe
+          var loop = true
+          var hasErased = false
+          var guard = 0
+          while (loop && guard < 32 && cur != null && cur.exists) {
+            guard += 1
+            cur match {
+              case pt: Types.PolyType =>
+                cur = pt.resType
+              case mt: Types.MethodType =>
+                if (mt.hasErasedParams) hasErased = true
+                params ++= mt.paramInfos
+                cur = mt.resType
+              case et: Types.ExprType =>
+                cur = et.resType
+              case _ =>
+                loop = false
+            }
+          }
+          (params.toList, cur, hasErased)
+        }
+
+        def erasedTypeToJvmDesc(tp: Types.Type, isReturn: Boolean, depth: Int): Option[String] = {
+          if (tp == null || !tp.exists) return None
+          if (depth > 16) return Some("Ljava/lang/Object;")
+          val stripped =
+            try tp.stripTypeVar
+            catch { case _: Throwable => tp }
+          stripped match {
+            case evt: TypeErasure.ErasedValueType =>
+              erasedTypeToJvmDesc(evt.erasedUnderlying, isReturn = false, depth + 1)
+            case ja: Types.JavaArrayType =>
+              erasedTypeToJvmDesc(ja.elemType, isReturn = false, depth + 1).map("[" + _)
+            case at: Types.AnnotatedType =>
+              erasedTypeToJvmDesc(at.parent, isReturn, depth + 1)
+            case tt: Types.ThisType =>
+              classSymToJvmDesc(tt.cls, isReturn)
+            case ci: Types.ClassInfo =>
+              classSymToJvmDesc(ci.cls, isReturn)
+            case _: Types.WildcardType | _: Types.ErrorType =>
+              None
+            case tr: Types.TypeRef =>
+              val sym = tr.symbol
+              if (sym.isClass) classSymToJvmDesc(sym, isReturn)
+              else {
+                val next =
+                  try tr.translucentSuperType
+                  catch { case _: Throwable => tr.hiBound }
+                if (next == null || !next.exists || (next eq tr)) Some("Ljava/lang/Object;")
+                else erasedTypeToJvmDesc(next, isReturn, depth + 1)
+              }
+            case tpr: Types.TypeParamRef =>
+              val hi =
+                try tpr.hiBound
+                catch { case _: Throwable => Types.NoType }
+              if (hi == null || !hi.exists || (hi eq tpr)) Some("Ljava/lang/Object;")
+              else erasedTypeToJvmDesc(hi, isReturn = false, depth + 1)
+            case tb: Types.TypeBounds =>
+              val hi = tb.hi
+              if (hi == null || !hi.exists || (hi eq tb)) Some("Ljava/lang/Object;")
+              else erasedTypeToJvmDesc(hi, isReturn = false, depth + 1)
+            case st: Types.SingletonType =>
+              val widened = st.widen
+              if (widened == null || !widened.exists || (widened eq st)) None
+              else erasedTypeToJvmDesc(widened, isReturn, depth + 1)
+            case _ =>
+              val cs = stripped.classSymbol
+              if (cs != null && cs.exists && cs.isClass) classSymToJvmDesc(cs, isReturn)
+              else None
+          }
+        }
+
+        def manualTypeToJvmDesc(
+            tp: Types.Type,
+            isReturn: Boolean,
+            isJavaDefined: Boolean,
+            depth: Int,
+            inArray: Boolean,
+        ): Option[String] = {
+          if (tp == null || !tp.exists) return None
+          if (depth > 16) return Some("Ljava/lang/Object;")
+          val defn = ctx.definitions
+          val stripped =
+            try tp.stripTypeVar
+            catch { case _: Throwable => tp }
+          stripped match {
+            case _: Types.WildcardType | _: Types.ErrorType =>
+              None
+            case _: Types.ExprType =>
+              Some("Lscala/Function0;")
+            case evt: TypeErasure.ErasedValueType =>
+              manualTypeToJvmDesc(evt.erasedUnderlying, isReturn = false, isJavaDefined, depth + 1, inArray = false)
+            case ja: Types.JavaArrayType =>
+              manualTypeToJvmDesc(ja.elemType, isReturn = false, isJavaDefined, depth + 1, inArray = true).map("[" + _)
+            case at: Types.AnnotatedType =>
+              manualTypeToJvmDesc(at.parent, isReturn, isJavaDefined, depth + 1, inArray)
+            case ap: Types.AppliedType =>
+              val tyconSym = ap.tycon.typeSymbol
+              if (tyconSym eq defn.RepeatedParamClass) {
+                if (isJavaDefined) {
+                  ap.args.headOption match {
+                    case Some(elem) =>
+                      manualTypeToJvmDesc(elem, isReturn = false, isJavaDefined, depth + 1, inArray = true).map("[" + _)
+                    case None => Some("[Ljava/lang/Object;")
+                  }
+                } else {
+                  val seqName = jvmInternalName(defn.SeqClass.asInstanceOf[Symbol]).getOrElse("scala/collection/immutable/Seq")
+                  Some(s"L$seqName;")
+                }
+              } else if (tyconSym eq defn.ByNameParamClass2x) {
+                Some("Lscala/Function0;")
+              } else if (tyconSym eq defn.ArrayClass) {
+                ap.args.headOption match {
+                  case Some(elem) =>
+                    val elemDealiased = elem.dealias.widen
+                    val elemSym = elemDealiased.typeSymbol
+                    if (
+                      elemDealiased.isInstanceOf[Types.TypeParamRef] ||
+                      elemDealiased.isInstanceOf[Types.TypeBounds] ||
+                      (!elemSym.isClass && !isJavaDefined)
+                    ) {
+                      Some("Ljava/lang/Object;")
+                    } else {
+                      manualTypeToJvmDesc(elem, isReturn = false, isJavaDefined, depth + 1, inArray = true).map("[" + _)
+                    }
+                  case None => Some("[Ljava/lang/Object;")
+                }
+              } else {
+                manualTypeToJvmDesc(ap.tycon, isReturn, isJavaDefined, depth + 1, inArray)
+              }
+            case and: Types.AndType =>
+              manualTypeToJvmDesc(and.tp1, isReturn = false, isJavaDefined, depth + 1, inArray)
+                .orElse(Some("Ljava/lang/Object;"))
+            case _: Types.OrType =>
+              Some("Ljava/lang/Object;")
+            case tb: Types.TypeBounds =>
+              val hi = tb.hi
+              if (hi == null || !hi.exists || (hi eq tb)) Some("Ljava/lang/Object;")
+              else manualTypeToJvmDesc(hi, isReturn = false, isJavaDefined, depth + 1, inArray)
+            case tpProxy: Types.TypeProxy =>
+              val dealt =
+                try tpProxy.dealias.widen
+                catch { case _: Throwable => tpProxy }
+              if (dealt ne tpProxy) {
+                manualTypeToJvmDesc(dealt, isReturn, isJavaDefined, depth + 1, inArray)
+              } else {
+                tpProxy match {
+                  case tr: Types.TypeRef =>
+                    val sym = tr.symbol
+                    if (sym.isClass) {
+                      classSymToJvmDesc(sym, isReturn)
+                    } else {
+                      val next =
+                        try tr.translucentSuperType
+                        catch { case _: Throwable => tr.hiBound }
+                      if (next == null || !next.exists || (next eq tr)) Some("Ljava/lang/Object;")
+                      else manualTypeToJvmDesc(next, isReturn = false, isJavaDefined, depth + 1, inArray)
+                    }
+                  case tpr: Types.TypeParamRef =>
+                    val hi = tpr.hiBound
+                    if (hi == null || !hi.exists || (hi eq tpr)) Some("Ljava/lang/Object;")
+                    else manualTypeToJvmDesc(hi, isReturn = false, isJavaDefined, depth + 1, inArray)
+                  case _ =>
+                    val superTp =
+                      try tpProxy.translucentSuperType
+                      catch { case _: Throwable => Types.NoType }
+                    if (superTp == null || !superTp.exists || (superTp eq tpProxy)) None
+                    else manualTypeToJvmDesc(superTp, isReturn, isJavaDefined, depth + 1, inArray)
+                }
+              }
+            case ci: Types.ClassInfo =>
+              classSymToJvmDesc(ci.cls, isReturn)
+            case _ =>
+              val cs = stripped.classSymbol
+              if (cs != null && cs.exists && cs.isClass) classSymToJvmDesc(cs, isReturn)
+              else None
+          }
+        }
+
+        def assembleJvmDescriptor(
+            paramDescs: List[Option[String]],
+            retDesc: Option[String],
+        ): Option[String] = {
+          retDesc match {
+            case Some(ret) if ret.nonEmpty && !ret.contains("L;") =>
+              val sb = new java.lang.StringBuilder()
+              sb.append('(')
+              val it = paramDescs.iterator
+              while (it.hasNext) {
+                it.next() match {
+                  case Some(p) if p.nonEmpty && !p.contains("L;") =>
+                    sb.append(p)
+                  case _ =>
+                    return None
+                }
+              }
+              sb.append(')')
+              sb.append(ret)
+              Some(sb.toString)
+            case _ =>
+              None
+          }
+        }
+
         def erasedJvmDescriptor(s: Symbol): Option[String] = {
           try {
-            val sig = s.signature
-            val sb = new java.lang.StringBuilder()
-            sb.append('(')
-            sig.paramSigs.foreach {
-              case _: Int => ()
-              case typeName: String =>
-                sb.append(sigNameToJvmDesc(typeName, isReturn = false))
+            val dsym = dsymOf(s)
+            if (dsym == null || !dsym.exists) return None
+            val rawInfo = dsym.info
+            if (rawInfo == null || !rawInfo.exists) return None
+
+            val erasedInfoOpt: Option[Types.Type] =
+              try {
+                val transformed = TypeErasure.transformInfo(dsym, rawInfo)
+                if (transformed != null && transformed.exists) Some(transformed)
+                else None
+              } catch {
+                case _: Throwable => None
+              }
+
+            erasedInfoOpt match {
+              case Some(erasedInfo) =>
+                val (paramTypes, retType, _) = flattenMethodType(erasedInfo)
+                val paramDescs = paramTypes.map(pt => erasedTypeToJvmDesc(pt, isReturn = false, depth = 0))
+                val retDesc =
+                  if (s.isClassConstructor) Some("V")
+                  else erasedTypeToJvmDesc(retType, isReturn = true, depth = 0)
+                assembleJvmDescriptor(paramDescs, retDesc)
+              case None =>
+                val isJavaDef = s.flags.is(Flags.JavaDefined)
+                val (paramTypes, retType, hasErased) = flattenMethodType(rawInfo)
+                if (hasErased) None
+                else {
+                  val paramDescs = paramTypes.map(pt =>
+                    manualTypeToJvmDesc(pt, isReturn = false, isJavaDefined = isJavaDef, depth = 0, inArray = false)
+                  )
+                  val retDesc =
+                    if (s.isClassConstructor) Some("V")
+                    else manualTypeToJvmDesc(retType, isReturn = true, isJavaDefined = isJavaDef, depth = 0, inArray = false)
+                  assembleJvmDescriptor(paramDescs, retDesc)
+                }
             }
-            sb.append(')')
-            if (s.isClassConstructor) sb.append('V')
-            else sb.append(sigNameToJvmDesc(sig.resultSig, isReturn = true))
-            Some(sb.toString)
           } catch {
             case _: Throwable => None
           }
@@ -417,7 +675,19 @@ object CodehopTastyBridge {
             .distinct
             .sortBy(-_.length)
 
-        def classifyOrigin(s: Symbol, owner: Symbol): (String, Option[String], Option[String], Option[String]) = {
+        val jarEntryExistsCache = mutable.HashMap.empty[(String, String), Boolean]
+
+        def cachedJarEntryExists(jarPath: String, entryPath: String): Boolean =
+          jarEntryExistsCache.getOrElseUpdate(
+            (jarPath, entryPath),
+            jarEntryExists(jarPath, entryPath),
+          )
+
+        def classifyOrigin(
+            s: Symbol,
+            owner: Symbol,
+            binaryOwner: Option[String],
+        ): (String, Option[String], Option[String], Option[String]) = {
           val dsym = dsymOf(s)
           val downer = dsymOf(owner)
           val afCandidates = List(
@@ -425,10 +695,20 @@ object CodehopTastyBridge {
             safeAssociatedFile(downer),
             safeAssociatedFile(dsym.topLevelClass),
           ).flatten
-          afCandidates.headOption match {
+          val (kind, containerOpt, entryOpt, jdkModOpt) = afCandidates.headOption match {
             case None => ("UNKNOWN", None, None, None)
             case Some(af) => classifyAbstractFile(af, workspaceClassDirs, req.workspaceRoot, req.platform)
           }
+          val normalizedEntry =
+            normalizeJvmTastyOriginEntry(
+              platform = req.platform,
+              originKind = kind,
+              containerOpt = containerOpt,
+              entryOpt = entryOpt,
+              binaryOwner = binaryOwner,
+              jarHasEntry = cachedJarEntryExists,
+            )
+          (kind, containerOpt, normalizedEntry, jdkModOpt)
         }
 
         def buildCallable(
@@ -472,7 +752,7 @@ object CodehopTastyBridge {
             memberName == "apply" && (isSynthetic || insertedApply)
           val binaryOwner = jvmInternalName(owner)
           val descriptor = erasedJvmDescriptor(s)
-          val (oKind, oContainer, oEntry, oJdkMod) = classifyOrigin(s, owner)
+          val (oKind, oContainer, oEntry, oJdkMod) = classifyOrigin(s, owner, binaryOwner)
           val recv = buildReceiver(qualOpt, s, owner, ownerSym)
 
           Some(
@@ -920,32 +1200,90 @@ object CodehopTastyBridge {
     container.endsWith("/rt.jar") || container.endsWith("/jrt-fs.jar") ||
       container.endsWith("/classes.jar")
 
-  private def sigNameToJvmDesc(name: String, isReturn: Boolean): String = {
-    var dims = 0
-    var base = name
-    while (base.endsWith("[]")) {
-      dims += 1
-      base = base.substring(0, base.length - 2)
+  private def metaInfVersionPrefix(entry: String): Option[String] = {
+    val prefix = "META-INF/versions/"
+    if (!entry.startsWith(prefix)) None
+    else {
+      val slash = entry.indexOf('/', prefix.length)
+      if (slash > prefix.length) {
+        val ver = entry.substring(prefix.length, slash)
+        if (ver.nonEmpty && ver.forall(_.isDigit)) Some(entry.substring(0, slash + 1))
+        else None
+      } else None
     }
-    val elemDesc = base match {
-      case "scala.Boolean" | "boolean" => "Z"
-      case "scala.Byte" | "byte" => "B"
-      case "scala.Char" | "char" => "C"
-      case "scala.Short" | "short" => "S"
-      case "scala.Int" | "int" => "I"
-      case "scala.Long" | "long" => "J"
-      case "scala.Float" | "float" => "F"
-      case "scala.Double" | "double" => "D"
-      case "scala.Unit" | "void" =>
-        if (isReturn && dims == 0) "V" else "Lscala/runtime/BoxedUnit;"
-      case "scala.Any" | "scala.AnyRef" | "java.lang.Object" =>
-        "Ljava/lang/Object;"
-      case "scala.Nothing" => "Lscala/runtime/Nothing$;"
-      case "scala.Null" => "Lscala/runtime/Null$;"
-      case other =>
-        "L" + other.replace('.', '/') + ";"
+  }
+
+  private def jarEntryExists(jarPath: String, entryPath: String): Boolean = {
+    var zf: ZipFile = null
+    try {
+      zf = new ZipFile(jarPath)
+      zf.getEntry(entryPath) != null
+    } catch {
+      case _: Throwable => false
+    } finally {
+      if (zf != null) {
+        try zf.close()
+        catch { case _: Throwable => () }
+      }
     }
-    if (dims == 0) elemDesc else ("[" * dims) + elemDesc
+  }
+
+  private def dirEntryExists(dirPath: String, entryPath: String): Boolean =
+    try new File(dirPath, entryPath).isFile
+    catch { case _: Throwable => false }
+
+  private def normalizeJvmTastyOriginEntry(
+      platform: String,
+      originKind: String,
+      containerOpt: Option[String],
+      entryOpt: Option[String],
+      binaryOwner: Option[String],
+      jarHasEntry: (String, String) => Boolean,
+  ): Option[String] = {
+    if (platform != "jvm") return entryOpt
+    if (originKind != "DEPENDENCY_JAR" && originKind != "WORKSPACE_CLASS_DIR") return entryOpt
+    (binaryOwner, entryOpt) match {
+      case (Some(bin), Some(entry)) if bin.nonEmpty && entry.endsWith(".tasty") =>
+        val baseClassEntry = s"$bin.class"
+        if (originKind == "DEPENDENCY_JAR") {
+          (metaInfVersionPrefix(entry), containerOpt) match {
+            case (Some(mrPrefix), Some(jarPath)) =>
+              val versioned = s"$mrPrefix$baseClassEntry"
+              if (jarHasEntry(jarPath, versioned)) Some(versioned)
+              else Some(baseClassEntry)
+            case _ =>
+              Some(baseClassEntry)
+          }
+        } else {
+          Some(baseClassEntry)
+        }
+      case (Some(bin), Some(entry)) if bin.nonEmpty && entry.endsWith(".class") =>
+        val baseClassEntry = s"$bin.class"
+        val mrPrefixOpt = metaInfVersionPrefix(entry)
+        val alreadyMatches =
+          entry == baseClassEntry || mrPrefixOpt.exists(p => entry == s"$p$baseClassEntry")
+        if (alreadyMatches) entryOpt
+        else if (originKind == "DEPENDENCY_JAR") {
+          containerOpt match {
+            case Some(jarPath) =>
+              val versionedOpt = mrPrefixOpt.map(p => s"$p$baseClassEntry")
+              if (versionedOpt.exists(v => jarHasEntry(jarPath, v))) versionedOpt
+              else if (jarHasEntry(jarPath, baseClassEntry)) Some(baseClassEntry)
+              else entryOpt
+            case None =>
+              entryOpt
+          }
+        } else {
+          containerOpt match {
+            case Some(dirPath) if dirEntryExists(dirPath, baseClassEntry) =>
+              Some(baseClassEntry)
+            case _ =>
+              entryOpt
+          }
+        }
+      case _ =>
+        entryOpt
+    }
   }
 
   private def lspPositionToOffset(

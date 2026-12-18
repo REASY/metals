@@ -6,6 +6,8 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util as ju
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
 
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContext.Implicits.global
@@ -84,26 +86,74 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
     new l.Position(lineIdx, rel)
   }
 
+  private def packageDirAsJar(dir: Path, jarPath: Path): Unit = {
+    Files.createDirectories(jarPath.getParent)
+    val jos = new JarOutputStream(Files.newOutputStream(jarPath))
+    try {
+      val stream = Files.walk(dir)
+      try {
+        stream.iterator().asScala.filter(Files.isRegularFile(_)).foreach { f =>
+          val rel = dir.relativize(f).toString.replace('\\', '/')
+          jos.putNextEntry(new JarEntry(rel))
+          jos.write(Files.readAllBytes(f))
+          jos.closeEntry()
+        }
+      } finally {
+        stream.close()
+      }
+    } finally {
+      jos.close()
+    }
+  }
+
   private def runScala3VersionCheck(scalaVersion: String): Unit = {
     val tmpRoot = Files.createTempDirectory(s"metals-tasty-$scalaVersion-")
     val wsDir = tmpRoot.resolve("ws")
     val srcDir = wsDir.resolve("src/main/scala/pilot")
     val upstreamSrcDir = wsDir.resolve("upstream/src/main/scala/pilot")
     val upstreamOutDir = wsDir.resolve("upstream-classes")
+    val depSrcDir = tmpRoot.resolve("dep-src/pilot")
+    val depOutDir = tmpRoot.resolve("dep-classes")
+    val depJar = tmpRoot.resolve("deps/jardep.jar")
     val outDir = tmpRoot.resolve("classes")
     Files.createDirectories(srcDir)
     Files.createDirectories(upstreamSrcDir)
+    Files.createDirectories(depSrcDir)
 
     val compilerJars = resolveScala3CompilerJars(scalaVersion)
     val upstreamSource =
       """package pilot
         |object UpstreamLib {
         |  def ping(x: Int): Int = x + 100
+        |  trait Workspace {
+        |    def workspace: String
+        |  }
+        |  final class WorkspaceImpl extends Workspace {
+        |    def workspace: String = "/ws"
+        |  }
+        |  def makeWorkspace(): Workspace = new WorkspaceImpl()
         |}
         |""".stripMargin
     val upstreamFile = upstreamSrcDir.resolve("UpstreamLib.scala")
     Files.writeString(upstreamFile, upstreamSource, StandardCharsets.UTF_8)
     compileScala3(compilerJars, compilerJars, upstreamOutDir, Seq(upstreamFile))
+
+    val depSource =
+      """package pilot
+        |object JarDep {
+        |  trait Nested {
+        |    def label: String
+        |  }
+        |  final class NestedImpl extends Nested {
+        |    def label: String = "jar-ok"
+        |  }
+        |  def makeNested(): Nested = new NestedImpl()
+        |}
+        |""".stripMargin
+    val depFile = depSrcDir.resolve("JarDep.scala")
+    Files.writeString(depFile, depSource, StandardCharsets.UTF_8)
+    compileScala3(compilerJars, compilerJars, depOutDir, Seq(depFile))
+    packageDirAsJar(depOutDir, depJar)
 
     val macrosSource =
       """package pilot
@@ -119,10 +169,23 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
 
     val useSource =
       """package pilot
+        |object Outer {
+        |  class Inner
+        |}
+        |class Meter(val v: Double) extends AnyVal
+        |object OpaqueTypes {
+        |  opaque type UserId = Long
+        |  def make(raw: Long): UserId = raw
+        |  def unwrap(id: UserId): Long = id
+        |}
         |object Lib {
         |  def test(x: Int): Int = x + 1
         |  def test(s: String): Int = s.length
         |  inline def inc(x: Int): Int = x + 1
+        |  def prop: Outer.Inner = new Outer.Inner()
+        |  def acceptNested(m: java.nio.channels.FileChannel.MapMode, in: Outer.Inner): Outer.Inner = in
+        |  def meterAdd(m: Meter)(byName: => Int): Meter = new Meter(m.v + byName)
+        |  def takeUnit(u: Unit): Unit = ()
         |}
         |object Exists {
         |  def apply(path: String): Boolean = path.nonEmpty
@@ -155,6 +218,19 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
         |  val j = new scala.collection.immutable.::(1, Nil)
         |  val k = java.util.Comparator.naturalOrder[String]()
         |  val l = UpstreamLib.ping(1)
+        |  val rx = "abc".r
+        |  val mk = List(1, 2).mkString
+        |  val p = Lib.prop
+        |  def mapChannel(ch: java.nio.channels.FileChannel): java.nio.MappedByteBuffer =
+        |    ch.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0L, 0L)
+        |  val nst = Lib.acceptNested(java.nio.channels.FileChannel.MapMode.READ_ONLY, new Outer.Inner())
+        |  val wsObj = UpstreamLib.makeWorkspace()
+        |  val wsVal = wsObj.workspace
+        |  val jarObj = JarDep.makeNested()
+        |  val jarVal = jarObj.label
+        |  val mRes = Lib.meterAdd(new Meter(1.5))(2)
+        |  val uRes = Lib.takeUnit(())
+        |  val uid = OpaqueTypes.unwrap(OpaqueTypes.make(42L))
         |}
         |""".stripMargin
     val useFile = srcDir.resolve("Use.scala")
@@ -162,7 +238,7 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
     Files.write(useFile, useBytes)
     compileScala3(
       compilerJars,
-      compilerJars ++ Seq(outDir, upstreamOutDir),
+      compilerJars ++ Seq(outDir, upstreamOutDir, depJar),
       outDir,
       Seq(useFile),
     )
@@ -182,6 +258,16 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       posOfToken(useSource, "immutable.::(1, Nil)", "::"),
       posOfToken(useSource, "Comparator.naturalOrder", "naturalOrder"),
       posOfToken(useSource, "UpstreamLib.ping(1)", "ping"),
+      posOfToken(useSource, "\"abc\".r", "r"),
+      posOfToken(useSource, "List(1, 2).mkString", "mkString"),
+      posOfToken(useSource, "Lib.prop", "prop"),
+      posOfToken(useSource, "ch.map(java.nio.channels.FileChannel.MapMode.READ_ONLY", "map"),
+      posOfToken(useSource, "Lib.acceptNested(", "acceptNested"),
+      posOfToken(useSource, "wsObj.workspace", "workspace"),
+      posOfToken(useSource, "jarObj.label", "label"),
+      posOfToken(useSource, "Lib.meterAdd(", "meterAdd"),
+      posOfToken(useSource, "Lib.takeUnit(())", "takeUnit"),
+      posOfToken(useSource, "OpaqueTypes.unwrap(", "unwrap"),
     )
 
     val md5 = ScalaCallsiteSelectionEvidence.md5Hex(useBytes)
@@ -195,7 +281,7 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
 
     val provider = new Scala3TastySelectionProvider(AbsolutePath(wsDir))
     try {
-      val cpEntries = (Seq(outDir, upstreamOutDir) ++ compilerJars).map(_.toString)
+      val cpEntries = (Seq(outDir, upstreamOutDir, depJar) ++ compilerJars).map(_.toString)
       val scalacOpts = List("-deprecation", "-Xfatal-warnings")
       val docRes = Await.result(
         provider.inspectDocument(
@@ -348,21 +434,92 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       assertEquals(cmpCall.isOwnerInterface, true)
       assertEquals(cmpCall.isOwnerFinal, false)
 
-      // 13 (P1-5): upstream workspace module class dir origin
+      // 13 (P1-5): upstream workspace module class dir origin (.tasty -> $binaryOwner.class on JVM)
       val upCall = results(13).selectedCallable
       assertEquals(results(13).status, "AVAILABLE", clues(results(13)))
+      assertEquals(upCall.binaryOwner, "pilot/UpstreamLib$")
       assertEquals(upCall.origin.kind, "WORKSPACE_CLASS_DIR")
       assertEquals(
         upCall.origin.containerPath,
         upstreamOutDir.toAbsolutePath.normalize().toString.replace('\\', '/'),
       )
-      assert(
-        upCall.origin.entryPath == "pilot/UpstreamLib.class" ||
-          upCall.origin.entryPath == "pilot/UpstreamLib$.class" ||
-          upCall.origin.entryPath == "pilot/UpstreamLib.tasty" ||
-          upCall.origin.entryPath == "pilot/UpstreamLib$.tasty",
-        clues(upCall.origin.entryPath),
+      assertEquals(upCall.origin.entryPath, "pilot/UpstreamLib$.class")
+
+      // 14: parameterless def StringOps#r (never "()L;", and .tasty -> .class on Scala 3.9+)
+      val rxCall = results(14).selectedCallable
+      assertEquals(results(14).status, "AVAILABLE", clues(results(14).reason))
+      assertEquals(rxCall.memberName, "r")
+      assertEquals(rxCall.erasedJvmDescriptor, "()Lscala/util/matching/Regex;")
+      assertEquals(rxCall.origin.kind, "DEPENDENCY_JAR")
+      assertEquals(rxCall.origin.entryPath, s"${rxCall.binaryOwner}.class")
+
+      // 15: parameterless def IterableOnceOps#mkString (never "()L;", and .tasty -> .class on Scala 3.9+)
+      val mkCall = results(15).selectedCallable
+      assertEquals(results(15).status, "AVAILABLE", clues(results(15).reason))
+      assertEquals(mkCall.memberName, "mkString")
+      assertEquals(mkCall.erasedJvmDescriptor, "()Ljava/lang/String;")
+      assertEquals(mkCall.origin.kind, "DEPENDENCY_JAR")
+      assertEquals(mkCall.origin.entryPath, s"${mkCall.binaryOwner}.class")
+
+      // 16: parameterless def returning Scala nested class Outer.Inner
+      val propCall = results(16).selectedCallable
+      assertEquals(results(16).status, "AVAILABLE", clues(results(16).reason))
+      assertEquals(propCall.memberName, "prop")
+      assertEquals(propCall.erasedJvmDescriptor, "()Lpilot/Outer$Inner;")
+
+      // 17: Java static nested class parameter (FileChannel.MapMode -> FileChannel$MapMode, never $/)
+      val mapCall = results(17).selectedCallable
+      assertEquals(results(17).status, "AVAILABLE", clues(results(17).reason))
+      assertEquals(mapCall.memberName, "map")
+      assertEquals(
+        mapCall.erasedJvmDescriptor,
+        "(Ljava/nio/channels/FileChannel$MapMode;JJ)Ljava/nio/MappedByteBuffer;",
       )
+      assert(!mapCall.erasedJvmDescriptor.contains("$/"))
+
+      // 18: Scala method taking Java static nested class + Scala nested class and returning Scala nested class
+      val acceptNestedCall = results(18).selectedCallable
+      assertEquals(results(18).status, "AVAILABLE", clues(results(18).reason))
+      assertEquals(
+        acceptNestedCall.erasedJvmDescriptor,
+        "(Ljava/nio/channels/FileChannel$MapMode;Lpilot/Outer$Inner;)Lpilot/Outer$Inner;",
+      )
+      assert(!acceptNestedCall.erasedJvmDescriptor.contains("$/"))
+
+      // 19: parameterless def on nested workspace trait (UpstreamLib.tasty -> UpstreamLib$Workspace.class)
+      val wsCall = results(19).selectedCallable
+      assertEquals(results(19).status, "AVAILABLE", clues(results(19).reason))
+      assertEquals(wsCall.binaryOwner, "pilot/UpstreamLib$Workspace")
+      assertEquals(wsCall.erasedJvmDescriptor, "()Ljava/lang/String;")
+      assertEquals(wsCall.origin.kind, "WORKSPACE_CLASS_DIR")
+      assertEquals(wsCall.origin.entryPath, "pilot/UpstreamLib$Workspace.class")
+
+      // 20: parameterless def on nested dependency JAR trait (JarDep.tasty -> JarDep$Nested.class)
+      val jarCall = results(20).selectedCallable
+      assertEquals(results(20).status, "AVAILABLE", clues(results(20).reason))
+      assertEquals(jarCall.binaryOwner, "pilot/JarDep$Nested")
+      assertEquals(jarCall.erasedJvmDescriptor, "()Ljava/lang/String;")
+      assertEquals(jarCall.origin.kind, "DEPENDENCY_JAR")
+      assertEquals(
+        jarCall.origin.containerPath,
+        depJar.toAbsolutePath.normalize().toString.replace('\\', '/'),
+      )
+      assertEquals(jarCall.origin.entryPath, "pilot/JarDep$Nested.class")
+
+      // 21: derived value class + curried method + by-name parameter
+      val meterCall = results(21).selectedCallable
+      assertEquals(results(21).status, "AVAILABLE", clues(results(21).reason))
+      assertEquals(meterCall.erasedJvmDescriptor, "(DLscala/Function0;)D")
+
+      // 22: Unit parameter -> BoxedUnit, Unit return -> V
+      val unitCall = results(22).selectedCallable
+      assertEquals(results(22).status, "AVAILABLE", clues(results(22).reason))
+      assertEquals(unitCall.erasedJvmDescriptor, "(Lscala/runtime/BoxedUnit;)V")
+
+      // 23: opaque type erased to underlying primitive even outside defining scope
+      val opaqueCall = results(23).selectedCallable
+      assertEquals(results(23).status, "AVAILABLE", clues(results(23).reason))
+      assertEquals(opaqueCall.erasedJvmDescriptor, "(J)J")
 
       // P1-7: indexed workspace stays strictly immutable (no .metals created)
       assert(!Files.exists(wsDir.resolve(".metals")))
@@ -442,6 +599,10 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
 
   test("scala-3.3.9-tasty-selection-evidence") {
     runScala3VersionCheck("3.3.9")
+  }
+
+  test("scala-3.7.4-tasty-selection-evidence") {
+    runScala3VersionCheck("3.7.4")
   }
 
   test("scala-3.9.0-tasty-selection-evidence") {
