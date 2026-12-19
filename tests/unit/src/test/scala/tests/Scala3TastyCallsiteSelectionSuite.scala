@@ -1559,4 +1559,101 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       "/ws/.bloop/app/bloop-bsp-clients-classes/classes-Metals-123/sub",
     )
   }
+
+  test("scala3-bounded-type-param-and-intersection-receivers") {
+    val tmp = Files.createTempDirectory("codehop-scala3-recv-")
+    val wsDir = tmp.resolve("ws")
+    val srcDir = wsDir.resolve("src/main/scala/demo3")
+    val outDir = tmp.resolve("out")
+    Files.createDirectories(srcDir)
+    val compilerJars = resolveScala3CompilerJars("3.3.9")
+    val source =
+      """|package demo3
+         |
+         |trait Base {
+         |  def baseMethod(): Int = 1
+         |}
+         |trait Sub extends Base
+         |trait Other {
+         |  def otherMethod(): Int = 2
+         |}
+         |
+         |object BoundedScala3 {
+         |  def enumLookup[E <: Enumeration](e: E, s: String): e.Value = e.withName(s)
+         |  def subCall[S <: Sub](s: S): Int = s.baseMethod()
+         |  def interCall(x: Sub & Other): Int = x.baseMethod() + x.otherMethod()
+         |}
+         |""".stripMargin
+    val file = srcDir.resolve("BoundedScala3.scala")
+    val bytes = source.getBytes(StandardCharsets.UTF_8)
+    Files.write(file, bytes)
+    compileScala3(compilerJars, compilerJars :+ outDir, outDir, Seq(file))
+
+    val md5 = ScalaCallsiteSelectionEvidence.md5Hex(bytes)
+    val sha256 = ScalaCallsiteSelectionEvidence.sha256Prefixed(bytes)
+    val docIn = Scala3TastySelectionProvider.BatchDocumentInput(
+      docReq = ScalaCallsiteSelectionDocumentRequest(
+        uri = file.toUri.toString,
+        md5 = md5,
+        sourceSha256 = sha256,
+        positions = List(
+          posOfToken(source, "e.withName(s)", "withName"),
+          posOfToken(source, "s.baseMethod()", "baseMethod"),
+          posOfToken(source, "x.baseMethod()", "baseMethod"),
+          posOfToken(source, "x.otherMethod()", "otherMethod"),
+        ).asJava,
+      ),
+      docAbsPath = AbsolutePath(file),
+      sourceText = source,
+      verifiedMd5 = md5,
+      verifiedSha256 = sha256,
+    )
+    val cpEntries = (Seq(outDir) ++ compilerJars).map(_.toString)
+    val provider = new Scala3TastySelectionProvider(AbsolutePath(wsDir))
+    try {
+      val batchResults = Await.result(
+        provider.inspectBatch(
+          docs = Seq(docIn),
+          buildTargetId = "file:/test/?id=demo3",
+          scalaVersion = "3.3.9",
+          platform = "jvm",
+          compilerJars = compilerJars,
+          classpathEntries = cpEntries,
+          compilerOptions = Nil,
+          outputRootPath = outDir,
+          targetBaseDir = Some(wsDir),
+          limits = ScalaCallsiteSelectionEvidence.effectiveLimits(null),
+          cancelToken = EmptyCancelToken,
+        ),
+        60.seconds,
+      )
+      assertEquals(batchResults.size, 1)
+      val doc = batchResults.head
+      assertEquals(doc.status, "AVAILABLE", clues(doc.reason))
+
+      val enumRow = doc.results.get(0).selectedCallable
+      assertEquals(enumRow.memberName, "withName")
+      assertEquals(enumRow.receiver.ownerSymbol, "scala/Enumeration#")
+      assertEquals(enumRow.receiver.relationshipKind, "EXACT_OWNER")
+
+      val subRow = doc.results.get(1).selectedCallable
+      assertEquals(subRow.memberName, "baseMethod")
+      assertEquals(subRow.receiver.ownerSymbol, "demo3/Sub#")
+      assertEquals(subRow.receiver.relationshipKind, "SUBTYPE")
+      assertEquals(subRow.receiver.supertypeChain.asScala.toList, List("demo3/Sub#", "demo3/Base#"))
+
+      val interBase = doc.results.get(2).selectedCallable
+      assertEquals(interBase.memberName, "baseMethod")
+      assertEquals(interBase.receiver.ownerSymbol, "demo3/Sub#")
+      assertEquals(interBase.receiver.relationshipKind, "SUBTYPE")
+      assertEquals(interBase.receiver.supertypeChain.asScala.toList, List("demo3/Sub#", "demo3/Base#"))
+
+      val interOther = doc.results.get(3).selectedCallable
+      assertEquals(interOther.memberName, "otherMethod")
+      assertEquals(interOther.receiver.ownerSymbol, "demo3/Other#")
+      assertEquals(interOther.receiver.relationshipKind, "EXACT_OWNER")
+    } finally {
+      provider.cancel()
+    }
+  }
 }

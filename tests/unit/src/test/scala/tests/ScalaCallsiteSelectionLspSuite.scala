@@ -740,4 +740,157 @@ class ScalaCallsiteSelectionLspSuite
       assertEquals(sel.receiver.relationshipKind, "EXACT_OWNER")
     }
   }
+
+  test("scala2-ct-sym-release-8-jdk-origin") {
+    cleanWorkspace()
+    val code =
+      """|package demo
+         |
+         |import java.math.BigInteger
+         |
+         |object CtSymCaller {
+         |  def check(a: BigInteger, b: BigInteger): Int =
+         |    a.signum() + a.compareTo(b)
+         |}
+         |""".stripMargin
+    for {
+      _ <- initialize(
+        s"""|/metals.json
+            |{
+            |  "a": {
+            |    "scalaVersion": "2.13.18",
+            |    "scalacOptions": ["-release", "8"]
+            |  }
+            |}
+            |/a/src/main/scala/demo/CtSymCaller.scala
+            |$code
+            |""".stripMargin
+      )
+      _ <- server.didOpenAndFocus("a/src/main/scala/demo/CtSymCaller.scala")
+      path = server.toPath("a/src/main/scala/demo/CtSymCaller.scala")
+      bytes = Files.readAllBytes(path.toNIO)
+      targetId = server.server.buildTargets
+        .inverseSources(path)
+        .get
+        .getUri
+      result <- server.fullServer
+        .scalaCallsiteSelectionEvidence(
+          ScalaCallsiteSelectionParams(
+            format = ScalaCallsiteSelectionEvidence.FormatVersion,
+            buildTargetId = targetId,
+            documents = List(
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = path.toURI.toString,
+                md5 = ScalaCallsiteSelectionEvidence.md5Hex(bytes),
+                sourceSha256 =
+                  ScalaCallsiteSelectionEvidence.sha256Prefixed(bytes),
+                positions = List(
+                  posOfToken(code, "a.signum()", "signum"),
+                  posOfToken(code, "a.compareTo(b)", "compareTo"),
+                ).asJava,
+              )
+            ).asJava,
+            limits = ScalaCallsiteSelectionLimits(2048, 64, 30000),
+          )
+        )
+        .asScala
+    } yield {
+      assertEquals(result.status, "AVAILABLE", clues(result.reason))
+      val doc = result.documents.get(0)
+      assertEquals(doc.status, "AVAILABLE", clues(doc.reason))
+      val signum = doc.results.get(0).selectedCallable
+      assertEquals(signum.memberName, "signum")
+      assertEquals(signum.origin.kind, "BOOTCLASSPATH_OR_JDK")
+      assertEquals(signum.origin.jdkModule, "java.base")
+      assertEquals(signum.origin.entryPath, "java/math/BigInteger.class")
+      val cmp = doc.results.get(1).selectedCallable
+      assertEquals(cmp.memberName, "compareTo")
+      assertEquals(cmp.origin.kind, "BOOTCLASSPATH_OR_JDK")
+      assertEquals(cmp.origin.jdkModule, "java.base")
+      assertEquals(cmp.origin.entryPath, "java/math/BigInteger.class")
+    }
+  }
+
+  test("scala2-bounded-type-param-receiver-unwraps-upper-bound") {
+    cleanWorkspace()
+    val code =
+      """|package demo
+         |
+         |trait Base {
+         |  def baseMethod(): Int = 1
+         |}
+         |trait Sub extends Base
+         |
+         |object BoundedCaller {
+         |  def enumLookup[E <: Enumeration](e: E, s: String): e.Value = e.withName(s)
+         |  def subCall[S <: Sub](s: S): Int = s.baseMethod()
+         |  def fBounded[C <: Comparable[C]](a: C, b: C): Int = a.compareTo(b)
+         |}
+         |""".stripMargin
+    for {
+      _ <- initialize(
+        s"""|/metals.json
+            |{
+            |  "a": { "scalaVersion": "2.13.18" }
+            |}
+            |/a/src/main/scala/demo/BoundedCaller.scala
+            |$code
+            |""".stripMargin
+      )
+      _ <- server.didOpenAndFocus("a/src/main/scala/demo/BoundedCaller.scala")
+      path = server.toPath("a/src/main/scala/demo/BoundedCaller.scala")
+      bytes = Files.readAllBytes(path.toNIO)
+      targetId = server.server.buildTargets
+        .inverseSources(path)
+        .get
+        .getUri
+      result <- server.fullServer
+        .scalaCallsiteSelectionEvidence(
+          ScalaCallsiteSelectionParams(
+            format = ScalaCallsiteSelectionEvidence.FormatVersion,
+            buildTargetId = targetId,
+            documents = List(
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = path.toURI.toString,
+                md5 = ScalaCallsiteSelectionEvidence.md5Hex(bytes),
+                sourceSha256 =
+                  ScalaCallsiteSelectionEvidence.sha256Prefixed(bytes),
+                positions = List(
+                  posOfToken(code, "e.withName(s)", "withName"),
+                  posOfToken(code, "s.baseMethod()", "baseMethod"),
+                  posOfToken(code, "a.compareTo(b)", "compareTo"),
+                ).asJava,
+              )
+            ).asJava,
+            limits = ScalaCallsiteSelectionLimits(2048, 64, 30000),
+          )
+        )
+        .asScala
+    } yield {
+      assertEquals(result.status, "AVAILABLE", clues(result.reason))
+      val doc = result.documents.get(0)
+      assertEquals(doc.status, "AVAILABLE", clues(doc.reason))
+
+      val enumRow = doc.results.get(0).selectedCallable
+      assertEquals(enumRow.memberName, "withName")
+      assertEquals(enumRow.ownerSymbol, "scala/Enumeration#")
+      assertEquals(enumRow.receiver.ownerSymbol, "scala/Enumeration#")
+      assertEquals(enumRow.receiver.binaryOwner, "scala/Enumeration")
+      assertEquals(enumRow.receiver.relationshipKind, "EXACT_OWNER")
+
+      val subRow = doc.results.get(1).selectedCallable
+      assertEquals(subRow.memberName, "baseMethod")
+      assertEquals(subRow.ownerSymbol, "demo/Base#")
+      assertEquals(subRow.receiver.ownerSymbol, "demo/Sub#")
+      assertEquals(subRow.receiver.binaryOwner, "demo/Sub")
+      assertEquals(subRow.receiver.relationshipKind, "SUBTYPE")
+      assertEquals(subRow.receiver.supertypeChain.asScala.toList, List("demo/Sub#", "demo/Base#"))
+
+      val fbRow = doc.results.get(2).selectedCallable
+      assertEquals(fbRow.memberName, "compareTo")
+      assertEquals(fbRow.ownerSymbol, "java/lang/Comparable#")
+      assertEquals(fbRow.receiver.ownerSymbol, "java/lang/Comparable#")
+      assertEquals(fbRow.receiver.relationshipKind, "EXACT_OWNER")
+    }
+  }
 }

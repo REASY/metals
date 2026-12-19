@@ -1073,6 +1073,72 @@ object CodehopTastyBridge {
           else List(recvOwnerSym, targetOwnerSym).filter(_.nonEmpty).distinct
         }
 
+        def extractConcreteReceiverSymbol(
+            dtpe: Types.Type,
+            targetOwner: Symbol,
+            visited: Set[Symbols.Symbol] = Set.empty,
+            depth: Int = 0,
+        ): Symbol = {
+          if (depth > 32 || dtpe == null || !dtpe.exists) return Symbol.noSymbol
+          val norm =
+            try dtpe.widen.dealias
+            catch { case _: Throwable => return Symbol.noSymbol }
+          norm match {
+            case and: Types.AndType =>
+              val parts = List(and.tp1, and.tp2).flatMap { p =>
+                val sym = extractConcreteReceiverSymbol(p, targetOwner, visited, depth + 1)
+                if (sym != Symbol.noSymbol) Some(sym) else None
+              }
+              parts
+                .find(s => sameOwner(normalizeOwner(s), targetOwner))
+                .orElse(parts.find { s =>
+                  try normalizeOwner(s).typeRef.baseClasses.exists(b => sameOwner(b, targetOwner))
+                  catch { case _: Throwable => false }
+                })
+                .orElse(parts.headOption)
+                .getOrElse(Symbol.noSymbol)
+            case ref: Types.RefinedType =>
+              extractConcreteReceiverSymbol(ref.parent, targetOwner, visited, depth + 1)
+            case tb: Types.TypeBounds =>
+              extractConcreteReceiverSymbol(tb.hi, targetOwner, visited, depth + 1)
+            case tpr: Types.TypeParamRef =>
+              val hi =
+                try tpr.hiBound
+                catch { case _: Throwable => Types.NoType }
+              if (hi != null && hi.exists && (hi ne tpr))
+                extractConcreteReceiverSymbol(hi, targetOwner, visited, depth + 1)
+              else Symbol.noSymbol
+            case tr: Types.TypeRef =>
+              val dsym = tr.symbol
+              if (dsym == null || !dsym.exists) Symbol.noSymbol
+              else if (dsym.isClass) dsym.asInstanceOf[Symbol]
+              else if (visited.contains(dsym)) Symbol.noSymbol
+              else {
+                val next =
+                  try tr.translucentSuperType
+                  catch { case _: Throwable => tr.hiBound }
+                if (next != null && next.exists && (next ne tr))
+                  extractConcreteReceiverSymbol(next, targetOwner, visited + dsym, depth + 1)
+                else Symbol.noSymbol
+              }
+            case _ =>
+              val dsym =
+                try norm.typeSymbol
+                catch { case _: Throwable => Symbols.NoSymbol }
+              if (dsym == null || !dsym.exists) Symbol.noSymbol
+              else if (dsym.isClass) dsym.asInstanceOf[Symbol]
+              else if (visited.contains(dsym)) Symbol.noSymbol
+              else {
+                val hi =
+                  try norm.hiBound
+                  catch { case _: Throwable => Types.NoType }
+                if (hi != null && hi.exists && (hi ne norm))
+                  extractConcreteReceiverSymbol(hi, targetOwner, visited + dsym, depth + 1)
+                else Symbol.noSymbol
+              }
+          }
+        }
+
         def buildReceiver(
             qualOpt: Option[Term],
             sym: Symbol,
@@ -1085,7 +1151,7 @@ object CodehopTastyBridge {
               val qSym = qual.symbol
               if (qSym != Symbol.noSymbol && qSym.flags.is(Flags.Package)) return None
               val rawRecv =
-                try qual.tpe.widen.dealias.typeSymbol
+                try extractConcreteReceiverSymbol(tpdOf(qual).tpe, targetOwner)
                 catch { case _: Throwable => Symbol.noSymbol }
               if (rawRecv == Symbol.noSymbol || rawRecv.flags.is(Flags.Package)) None
               else {
@@ -1704,6 +1770,24 @@ object CodehopTastyBridge {
       case None => ()
     }
 
+    val nioUriOpt =
+      try Option(af.jpath).map(_.toUri.toString)
+      catch { case _: Throwable => None }
+    nioUriOpt match {
+      case Some(uri) =>
+        extractJdkModuleEntry(uri) match {
+          case Some((mod, entry)) =>
+            return ("BOOTCLASSPATH_OR_JDK", None, Some(entry), Some(mod))
+          case None => ()
+        }
+        extractCtSymUriModuleEntry(uri) match {
+          case Some((mod, entry)) =>
+            return ("BOOTCLASSPATH_OR_JDK", None, Some(entry), Some(mod))
+          case None => ()
+        }
+      case None => ()
+    }
+
     af.underlyingSource match {
       case Some(src) if src.path != null && src.path.endsWith(".jar") =>
         val container =
@@ -1760,6 +1844,33 @@ object CodehopTastyBridge {
     } else {
       ("UNKNOWN", None, Some(absPath), None)
     }
+  }
+
+  private def extractCtSymUriModuleEntry(uri: String): Option[(String, String)] = {
+    val bangIdx = uri.indexOf("!/")
+    if (!uri.startsWith("jar:file:") || bangIdx <= 0) return None
+    val container = uri.substring(0, bangIdx).replace('\\', '/')
+    if (!container.endsWith("/lib/ct.sym")) return None
+    val normalized = uri.substring(bangIdx + 2).replace('\\', '/').stripPrefix("/")
+    if (!normalized.endsWith(".sig") || normalized.contains("..")) return None
+    val firstSlash = normalized.indexOf('/')
+    if (firstSlash <= 0) return None
+    val releaseCodes = normalized.substring(0, firstSlash)
+    if (
+      releaseCodes.isEmpty ||
+      !releaseCodes.forall(ch => (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'))
+    ) return None
+    val afterRelease = normalized.substring(firstSlash + 1)
+    val secondSlash = afterRelease.indexOf('/')
+    if (secondSlash <= 0 || secondSlash + 1 >= afterRelease.length) return None
+    val jdkModule = afterRelease.substring(0, secondSlash)
+    if (
+      !jdkModule.contains('.') ||
+      !jdkModule.forall(ch => ch.isLetterOrDigit || ch == '.' || ch == '_')
+    ) return None
+    val sigEntry = afterRelease.substring(secondSlash + 1)
+    if (sigEntry.length <= 4) return None
+    Some((jdkModule, sigEntry.stripSuffix(".sig") + ".class"))
   }
 
   private def extractJdkModuleEntry(path: String): Option[(String, String)] = {
