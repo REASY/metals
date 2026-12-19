@@ -851,6 +851,8 @@ final class ScalaCallsiteSelectionProvider(
       case _ =>
         val sym = norm.typeSymbol
         if (sym == null || sym == NoSymbol || sym.isRefinementClass) NoSymbol
+        else if (sym == definitions.RepeatedParamClass) definitions.SeqClass
+        else if (sym == definitions.JavaRepeatedParamClass) definitions.ArrayClass
         else if (sym.isAbstractType || sym.isTypeParameter || sym.isTypeSkolem) {
           if (visited.contains(sym)) NoSymbol
           else {
