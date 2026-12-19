@@ -669,4 +669,75 @@ class ScalaCallsiteSelectionLspSuite
       assertEquals(errDoc.reason, "COMPILER_ERROR")
     }
   }
+
+  test("scala2-refined-type-receiver-unwraps-parent") {
+    cleanWorkspace()
+    val code =
+      """|package demo
+         |
+         |trait Ops[A] {
+         |  type Out
+         |  def run(): Int = 1
+         |}
+         |
+         |object Ops {
+         |  def toOps[A](a: A): Ops[A] { type Out = Int } = new Ops[A] { type Out = Int }
+         |}
+         |
+         |object RefinedCaller {
+         |  val res: Int = Ops.toOps(42).run()
+         |}
+         |""".stripMargin
+    for {
+      _ <- initialize(
+        s"""|/metals.json
+            |{
+            |  "a": { "scalaVersion": "2.13.18" }
+            |}
+            |/a/src/main/scala/demo/RefinedCaller.scala
+            |$code
+            |""".stripMargin
+      )
+      _ <- server.didOpenAndFocus("a/src/main/scala/demo/RefinedCaller.scala")
+      path = server.toPath("a/src/main/scala/demo/RefinedCaller.scala")
+      bytes = Files.readAllBytes(path.toNIO)
+      targetId = server.server.buildTargets
+        .inverseSources(path)
+        .get
+        .getUri
+      result <- server.fullServer
+        .scalaCallsiteSelectionEvidence(
+          ScalaCallsiteSelectionParams(
+            format = ScalaCallsiteSelectionEvidence.FormatVersion,
+            buildTargetId = targetId,
+            documents = List(
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = path.toURI.toString,
+                md5 = ScalaCallsiteSelectionEvidence.md5Hex(bytes),
+                sourceSha256 =
+                  ScalaCallsiteSelectionEvidence.sha256Prefixed(bytes),
+                positions = List(
+                  posOfToken(code, "Ops.toOps(42).run()", "run")
+                ).asJava,
+              )
+            ).asJava,
+            limits = ScalaCallsiteSelectionLimits(2048, 64, 30000),
+          )
+        )
+        .asScala
+    } yield {
+      assertEquals(result.status, "AVAILABLE", clues(result.reason))
+      val doc = result.documents.get(0)
+      assertEquals(doc.status, "AVAILABLE", clues(doc.reason))
+      val row = doc.results.get(0)
+      assertEquals(row.status, "AVAILABLE", clues(row.reason))
+      val sel = row.selectedCallable
+      assertEquals(sel.memberName, "run")
+      assertEquals(sel.ownerSymbol, "demo/Ops#")
+      assert(sel.receiver != null)
+      assertEquals(sel.receiver.ownerSymbol, "demo/Ops#")
+      assertEquals(sel.receiver.binaryOwner, "demo/Ops")
+      assertEquals(sel.receiver.relationshipKind, "EXACT_OWNER")
+    }
+  }
 }
