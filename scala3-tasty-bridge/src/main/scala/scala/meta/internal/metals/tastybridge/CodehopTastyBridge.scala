@@ -1,9 +1,12 @@
 package scala.meta.internal.metals.tastybridge
 
 import java.io.File
+import java.nio.file.Paths
 import java.util.IdentityHashMap
 import java.util.zip.ZipFile
 import scala.collection.mutable
+import scala.util.control.NonFatal
+import dotty.tools.dotc.CompilationUnit
 import dotty.tools.dotc.Compiler
 import dotty.tools.dotc.Driver
 import dotty.tools.dotc.core.Contexts.Context
@@ -13,6 +16,7 @@ import dotty.tools.dotc.core.TypeErasure
 import dotty.tools.dotc.core.Types
 import dotty.tools.dotc.ast.tpd
 import dotty.tools.dotc.fromtasty.ReadTasty
+import dotty.tools.dotc.fromtasty.TASTYCompilationUnit
 import dotty.tools.dotc.fromtasty.TASTYCompiler
 import dotty.tools.dotc.reporting.StoreReporter
 import dotty.tools.dotc.semanticdb.CodehopSymbolNamer
@@ -32,6 +36,7 @@ object CodehopTastyBridge {
 
   private val MaxVisitedNodes = 100000
   private val MaxSupertypeChain = 32
+  private val MaxOpenZipFiles = 64
 
   private final case class LspPos(line: Int, character: Int)
   private final case class Request(
@@ -45,6 +50,112 @@ object CodehopTastyBridge {
       positions: List[LspPos],
       timeoutMs: Long,
   )
+
+  private final case class BatchDoc(
+      uri: String,
+      sourceText: String,
+      tastyFiles: List[String],
+      positions: List[LspPos],
+  )
+
+  private final case class BatchRequest(
+      platform: String,
+      classpath: List[String],
+      outputRoot: String,
+      workspaceRoot: String,
+      timeoutMs: Long,
+      documents: List[BatchDoc],
+  )
+
+  private final class DocState(
+      val doc: BatchDoc,
+      val lineStarts: Array[Int],
+      val requestedOffsets: Array[Int],
+  ) {
+    val candidates = mutable.ArrayBuffer.empty[CallCandidate]
+    val inlineds = mutable.ArrayBuffer.empty[InlinedSpan]
+    var visited: Int = 0
+    var boundExceeded: Boolean = false
+    var timedOut: Boolean = false
+    var staleProduct: Boolean = false
+    var unitsInspected: Int = 0
+    var emptyTreeUnits: Int = 0
+    var colliding: Boolean = false
+
+    def hasRequestedOffsetIn(start: Int, end: Int): Boolean = {
+      if (requestedOffsets.length == 0 || start >= end) return false
+      val idx = java.util.Arrays.binarySearch(requestedOffsets, start)
+      if (idx >= 0) true
+      else {
+        val ins = -(idx + 1)
+        ins < requestedOffsets.length && requestedOffsets(ins) < end
+      }
+    }
+  }
+
+  private final case class DocOutcome(
+      uri: String,
+      status: String,
+      reason: Option[String],
+      positions: List[LspPos],
+      lineStarts: Array[Int],
+      codeLength: Int,
+      candidates: mutable.ArrayBuffer[CallCandidate],
+      inlineds: mutable.ArrayBuffer[InlinedSpan],
+  )
+
+  /** Batch-scoped LRU ZipFile cache with bounded open FDs, closed unconditionally in finally. */
+  private final class BatchZipFileCache {
+    private val openJars =
+      new java.util.LinkedHashMap[String, Option[ZipFile]](MaxOpenZipFiles + 2, 0.75f, true) {
+        override def removeEldestEntry(
+            eldest: java.util.Map.Entry[String, Option[ZipFile]]
+        ): Boolean = {
+          if (size() > MaxOpenZipFiles) {
+            eldest.getValue.foreach { zf =>
+              try zf.close()
+              catch { case _: Throwable => () }
+            }
+            true
+          } else false
+        }
+      }
+    private val entryCache = mutable.HashMap.empty[(String, String), Boolean]
+
+    def entryExists(jarPath: String, entryPath: String): Boolean =
+      entryCache.getOrElseUpdate(
+        (jarPath, entryPath), {
+          val existing = openJars.get(jarPath)
+          val zfOpt =
+            if (existing != null) existing
+            else {
+              val opened =
+                try Some(new ZipFile(jarPath))
+                catch { case _: Throwable => None }
+              openJars.put(jarPath, opened)
+              opened
+            }
+          zfOpt match {
+            case Some(zf) =>
+              try zf.getEntry(entryPath) != null
+              catch { case _: Throwable => false }
+            case None => false
+          }
+        },
+      )
+
+    def close(): Unit = {
+      val it = openJars.values().iterator()
+      while (it.hasNext) {
+        it.next().foreach { zf =>
+          try zf.close()
+          catch { case _: Throwable => () }
+        }
+      }
+      openJars.clear()
+      entryCache.clear()
+    }
+  }
 
   private final case class InlinedSpan(
       tokenStart: Int,
@@ -101,58 +212,397 @@ object CodehopTastyBridge {
       callable: SelectedCallableData,
   )
 
-  /** Static entrypoint invoked via reflection from Metals. */
+  /** Static entrypoint invoked via reflection from Metals (single document). */
   def inspect(requestJson: String): String = {
     try {
       val req = parseRequest(requestJson)
-      runInspection(req)
+      runSingleInspection(req)
     } catch {
       case t: Throwable =>
         errorResponseJson("UNAVAILABLE", s"BRIDGE_EXCEPTION:${t.getClass.getSimpleName}:${Option(t.getMessage).getOrElse("")}")
     }
   }
 
-  private def runInspection(req: Request): String = {
-    val deadlineNanos = System.nanoTime() + req.timeoutMs * 1000000L
-    val code = req.sourceText
-    val lineStarts: Array[Int] = {
-      val buf = mutable.ArrayBuffer[Int](0)
-      var i = 0
-      while (i < code.length) {
-        if (code.charAt(i) == '\n') buf += (i + 1)
-        i += 1
+  /** Static entrypoint invoked via reflection from Metals (multi-document batch). */
+  def inspectBatch(batchRequestJson: String): String = {
+    try {
+      val req = parseBatchRequest(batchRequestJson)
+      runBatchInspection(req)
+    } catch {
+      case t: Throwable =>
+        renderBatchResponseJson(
+          "UNAVAILABLE",
+          Some(s"BRIDGE_EXCEPTION:${t.getClass.getSimpleName}:${Option(t.getMessage).getOrElse("")}"),
+          IndexedSeq.empty,
+        )
+    }
+  }
+
+  private def computeLineStarts(code: String): Array[Int] = {
+    val buf = mutable.ArrayBuffer[Int](0)
+    var i = 0
+    while (i < code.length) {
+      if (code.charAt(i) == '\n') buf += (i + 1)
+      i += 1
+    }
+    buf.toArray
+  }
+
+  private def computeRequestedOffsets(
+      positions: List[LspPos],
+      lineStarts: Array[Int],
+      codeLength: Int,
+  ): Array[Int] = {
+    val buf = mutable.ArrayBuffer.empty[Int]
+    positions.foreach { p =>
+      lspPositionToOffset(p, lineStarts, codeLength).foreach(buf += _)
+    }
+    if (buf.isEmpty) Array.emptyIntArray
+    else {
+      val arr = buf.toArray
+      java.util.Arrays.sort(arr)
+      var write = 1
+      var read = 1
+      while (read < arr.length) {
+        if (arr(read) != arr(write - 1)) {
+          arr(write) = arr(read)
+          write += 1
+        }
+        read += 1
       }
-      buf.toArray
+      if (write == arr.length) arr else java.util.Arrays.copyOf(arr, write)
+    }
+  }
+
+  private def normalizePath(p: String): String =
+    if (p == null || p.isEmpty) ""
+    else
+      try Paths.get(p).toAbsolutePath.normalize().toString.replace('\\', '/')
+      catch { case _: Throwable => p.replace('\\', '/') }
+
+  private def canonicalPathOpt(p: String): Option[String] =
+    if (p == null || p.isEmpty) None
+    else
+      try {
+        val c = new File(p).getCanonicalPath.replace('\\', '/')
+        if (c != null && c.nonEmpty) Some(c) else None
+      } catch {
+        case _: Throwable => None
+      }
+
+  private def computeWorkspaceClassDirs(
+      outputRoot: String,
+      classpath: List[String],
+  ): List[String] =
+    (outputRoot :: classpath)
+      .filter(e => e != null && e.nonEmpty && !e.endsWith(".jar") && !e.endsWith(".zip"))
+      .map(_.replace('\\', '/').stripSuffix("/"))
+      .distinct
+      .sortBy(-_.length)
+
+  private def runSingleInspection(req: Request): String = {
+    val deadlineNanos = System.nanoTime() + req.timeoutMs * 1000000L
+    val workspaceClassDirs = computeWorkspaceClassDirs(req.outputRoot, req.classpath)
+    val zipCache = new BatchZipFileCache()
+    try {
+      val doc = BatchDoc(
+        uri = req.uri,
+        sourceText = req.sourceText,
+        tastyFiles = req.tastyFiles,
+        positions = req.positions,
+      )
+      val outcome = runSingleDocOutcome(
+        doc = doc,
+        platform = req.platform,
+        classpath = req.classpath,
+        outputRoot = req.outputRoot,
+        workspaceRoot = req.workspaceRoot,
+        deadlineNanos = deadlineNanos,
+        zipCache = zipCache,
+        workspaceClassDirs = workspaceClassDirs,
+      )
+      renderSingleOutcomeJson(outcome)
+    } finally {
+      zipCache.close()
+    }
+  }
+
+  private def runBatchInspection(req: BatchRequest): String = {
+    val docs = req.documents.toIndexedSeq
+    if (docs.isEmpty) {
+      return renderBatchResponseJson("AVAILABLE", None, IndexedSeq.empty)
+    }
+    val deadlineNanos = System.nanoTime() + req.timeoutMs * 1000000L
+    val workspaceClassDirs = computeWorkspaceClassDirs(req.outputRoot, req.classpath)
+    val zipCache = new BatchZipFileCache()
+    try {
+      val outcomes = runCompilerPass(
+        docs = docs,
+        platform = req.platform,
+        classpath = req.classpath,
+        outputRoot = req.outputRoot,
+        workspaceRoot = req.workspaceRoot,
+        deadlineNanos = deadlineNanos,
+        zipCache = zipCache,
+        workspaceClassDirs = workspaceClassDirs,
+        allowSingleDocFallback = docs.size > 1,
+      )
+      if (outcomes.forall(_.status == "TIMEOUT")) {
+        renderBatchResponseJson("TIMEOUT", Some("TASTY_INSPECTION_TIMEOUT"), outcomes)
+      } else {
+        renderBatchResponseJson("AVAILABLE", None, outcomes)
+      }
+    } finally {
+      zipCache.close()
+    }
+  }
+
+  private def runSingleDocOutcome(
+      doc: BatchDoc,
+      platform: String,
+      classpath: List[String],
+      outputRoot: String,
+      workspaceRoot: String,
+      deadlineNanos: Long,
+      zipCache: BatchZipFileCache,
+      workspaceClassDirs: List[String],
+  ): DocOutcome = {
+    if (Thread.currentThread().isInterrupted || System.nanoTime() > deadlineNanos) {
+      val lineStarts = computeLineStarts(doc.sourceText)
+      DocOutcome(
+        uri = doc.uri,
+        status = "TIMEOUT",
+        reason = Some("TASTY_INSPECTION_TIMEOUT"),
+        positions = doc.positions,
+        lineStarts = lineStarts,
+        codeLength = doc.sourceText.length,
+        candidates = mutable.ArrayBuffer.empty,
+        inlineds = mutable.ArrayBuffer.empty,
+      )
+    } else {
+      runCompilerPass(
+        docs = IndexedSeq(doc),
+        platform = platform,
+        classpath = classpath,
+        outputRoot = outputRoot,
+        workspaceRoot = workspaceRoot,
+        deadlineNanos = deadlineNanos,
+        zipCache = zipCache,
+        workspaceClassDirs = workspaceClassDirs,
+        allowSingleDocFallback = false,
+      ).head
+    }
+  }
+
+  private def runCompilerPass(
+      docs: IndexedSeq[BatchDoc],
+      platform: String,
+      classpath: List[String],
+      outputRoot: String,
+      workspaceRoot: String,
+      deadlineNanos: Long,
+      zipCache: BatchZipFileCache,
+      workspaceClassDirs: List[String],
+      allowSingleDocFallback: Boolean,
+  ): IndexedSeq[DocOutcome] = {
+    val docStates: IndexedSeq[DocState] = docs.map { doc =>
+      val lineStarts = computeLineStarts(doc.sourceText)
+      val requestedOffsets = computeRequestedOffsets(doc.positions, lineStarts, doc.sourceText.length)
+      new DocState(doc, lineStarts, requestedOffsets)
     }
 
-    val candidates = mutable.ArrayBuffer.empty[CallCandidate]
-    val inlineds = mutable.ArrayBuffer.empty[InlinedSpan]
-    var visited = 0
-    var boundExceeded = false
-    var timedOut = false
-    var staleProduct = false
-    var unitsInspected = 0
+    val normOutputRoot = normalizePath(outputRoot).stripSuffix("/")
+    val canonOutputRoot = canonicalPathOpt(outputRoot).map(_.stripSuffix("/"))
+
+    def deriveClassName(path: String, root: String): Option[String] =
+      if (root.nonEmpty && path.startsWith(root + "/") && path.endsWith(".tasty")) {
+        val relNoExt = path.substring(root.length + 1, path.length - ".tasty".length)
+        if (relNoExt.nonEmpty) Some(relNoExt.replace('/', '.')) else None
+      } else None
+
+    // Strict duplicate/collision guard across distinct documents in a batch.
+    // Tracks both normalized and canonical paths (catching symlink aliases) as
+    // well as trailing-`$`-normalized class names (catching Foo.tasty vs Foo$.tasty).
+    val tastyPathClaims = mutable.HashMap.empty[String, mutable.LinkedHashSet[Int]]
+    val classNameClaims = mutable.HashMap.empty[String, mutable.LinkedHashSet[Int]]
+    val dedupedTastyByDoc: Array[List[String]] = Array.ofDim[List[String]](docs.size)
+
+    var di = 0
+    while (di < docs.size) {
+      val seenInDoc = mutable.LinkedHashSet.empty[String]
+      val uniqueFiles = mutable.ListBuffer.empty[String]
+      docs(di).tastyFiles.foreach { tf =>
+        if (tf != null && tf.nonEmpty) {
+          val norm = normalizePath(tf)
+          val canonOpt = canonicalPathOpt(tf)
+          val dedupKey = canonOpt.getOrElse(norm)
+          if (seenInDoc.add(dedupKey)) {
+            uniqueFiles += tf
+            tastyPathClaims.getOrElseUpdate(norm, mutable.LinkedHashSet.empty) += di
+            canonOpt.foreach { canon =>
+              if (canon != norm) {
+                tastyPathClaims.getOrElseUpdate(canon, mutable.LinkedHashSet.empty) += di
+              }
+            }
+            val cnOpt = deriveClassName(norm, normOutputRoot).orElse(
+              for {
+                c <- canonOpt
+                cr <- canonOutputRoot
+                cn <- deriveClassName(c, cr)
+              } yield cn
+            )
+            cnOpt.foreach { cn =>
+              classNameClaims.getOrElseUpdate(cn.stripSuffix("$"), mutable.LinkedHashSet.empty) += di
+            }
+          }
+        }
+      }
+      dedupedTastyByDoc(di) = uniqueFiles.toList
+      di += 1
+    }
+
+    if (docs.size > 1) {
+      tastyPathClaims.valuesIterator.foreach { claimants =>
+        if (claimants.size > 1) claimants.foreach(idx => docStates(idx).colliding = true)
+      }
+      classNameClaims.valuesIterator.foreach { claimants =>
+        if (claimants.size > 1) claimants.foreach(idx => docStates(idx).colliding = true)
+      }
+    }
+
+    val tastyPathToDocIdx = mutable.HashMap.empty[String, Int]
+    val classNameToDocIdx = mutable.HashMap.empty[String, Int]
+    val batchTastyFiles = mutable.ArrayBuffer.empty[String]
+
+    di = 0
+    while (di < docs.size) {
+      if (!docStates(di).colliding) {
+        dedupedTastyByDoc(di).foreach { tf =>
+          batchTastyFiles += tf
+          val norm = normalizePath(tf)
+          val canonOpt = canonicalPathOpt(tf)
+          tastyPathToDocIdx.put(norm, di)
+          canonOpt.foreach { canon =>
+            if (canon != norm) tastyPathToDocIdx.put(canon, di)
+          }
+          val cnOpt = deriveClassName(norm, normOutputRoot).orElse(
+            for {
+              c <- canonOpt
+              cr <- canonOutputRoot
+              cn <- deriveClassName(c, cr)
+            } yield cn
+          )
+          cnOpt.foreach { cn =>
+            classNameToDocIdx.put(cn, di)
+          }
+        }
+      }
+      di += 1
+    }
+
+    def resolveDocIdxByClassName(rawClassName: String): Option[Int] = {
+      if (rawClassName == null || rawClassName.isEmpty) None
+      else
+        classNameToDocIdx.get(rawClassName).orElse {
+          if (rawClassName.endsWith("$")) {
+            classNameToDocIdx.get(rawClassName.stripSuffix("$"))
+          } else None
+        }
+    }
+
+    def resolveDocIdxBySourceFile(loaded: CompilationUnit): Option[Int] = {
+      if (loaded == null || loaded.source == null || loaded.source.file == null) return None
+      val af = loaded.source.file
+      val raw = Option(af.file).map(_.getAbsolutePath).getOrElse(af.path)
+      if (raw == null || raw.isEmpty) return None
+      val norm = normalizePath(raw)
+      if (norm.endsWith(".tasty")) {
+        tastyPathToDocIdx.get(norm)
+      } else if (norm.endsWith("$.class")) {
+        tastyPathToDocIdx
+          .get(norm.stripSuffix("$.class") + ".tasty")
+          .orElse(tastyPathToDocIdx.get(norm.stripSuffix(".class") + ".tasty"))
+      } else if (norm.endsWith(".class")) {
+        tastyPathToDocIdx.get(norm.stripSuffix(".class") + ".tasty")
+      } else {
+        None
+      }
+    }
+
+    val unitToDocIdx = new IdentityHashMap[CompilationUnit, java.lang.Integer]()
+    var unmappedUnits = 0
+    var batchTimedOut = false
+
+    val trackingReadTasty = new ReadTasty {
+      override def readTASTY(unit: CompilationUnit)(using Context): Option[CompilationUnit] = {
+        val rawClassNameOpt: Option[String] = unit match {
+          case tcu: TASTYCompilationUnit => Option(tcu.className)
+          case _ => None
+        }
+        val loadedOpt = super.readTASTY(unit)
+        loadedOpt.foreach { loaded =>
+          val resolvedOpt: Option[Int] =
+            if (docs.size == 1 && !docStates(0).colliding) Some(0)
+            else {
+              val byClassName = rawClassNameOpt.flatMap(resolveDocIdxByClassName)
+              val bySourceFile = resolveDocIdxBySourceFile(loaded)
+              (byClassName, bySourceFile) match {
+                case (Some(a), Some(b)) if a == b => Some(a)
+                case (Some(a), None) => Some(a)
+                case (None, Some(b)) => Some(b)
+                case _ => None
+              }
+            }
+          resolvedOpt match {
+            case Some(docIdx) =>
+              unitToDocIdx.put(loaded, java.lang.Integer.valueOf(docIdx))
+            case None =>
+              unmappedUnits += 1
+          }
+        }
+        loadedOpt
+      }
+    }
 
     val inspectionPhase = new Phase {
       override def phaseName: String = "codehopCallsiteSelection"
 
       override def run(using ctx: Context): Unit = {
-        if (timedOut || boundExceeded || staleProduct) return
+        if (batchTimedOut) return
         if (Thread.currentThread().isInterrupted || System.nanoTime() > deadlineNanos) {
-          timedOut = true
+          batchTimedOut = true
           return
         }
         val unit = ctx.compilationUnit
         if (unit == null) return
-        unitsInspected += 1
+        val docIdxObj = unitToDocIdx.get(unit)
+        val docIdx =
+          if (docIdxObj != null) docIdxObj.intValue()
+          else if (docs.size == 1 && !docStates(0).colliding) 0
+          else {
+            resolveDocIdxBySourceFile(unit) match {
+              case Some(idx) => idx
+              case None =>
+                unmappedUnits += 1
+                return
+            }
+          }
+        val docState = docStates(docIdx)
+        if (docState.timedOut || docState.boundExceeded || docState.staleProduct) return
+        val rootTree = unit.tpdTree
+        if (rootTree == null || rootTree.isEmpty) {
+          docState.emptyTreeUnits += 1
+          return
+        }
+        docState.unitsInspected += 1
+        val code = docState.doc.sourceText
         val symBuilder = new CodehopSymbolNamer()
         given q: Quotes = QuotesImpl()
         import q.reflect.*
 
-        val rootTree = unit.tpdTree
         val rootSpan = rootTree.span
         if (rootSpan.exists && rootSpan.end > code.length) {
-          staleProduct = true
+          docState.staleProduct = true
           return
         }
 
@@ -668,21 +1118,6 @@ object CodehopTastyBridge {
           ReceiverData(recvOwnerSym, recvBinary, relKind, chain)
         }
 
-        val workspaceClassDirs: List[String] =
-          (req.outputRoot :: req.classpath)
-            .filter(e => e != null && e.nonEmpty && !e.endsWith(".jar") && !e.endsWith(".zip"))
-            .map(_.replace('\\', '/').stripSuffix("/"))
-            .distinct
-            .sortBy(-_.length)
-
-        val jarEntryExistsCache = mutable.HashMap.empty[(String, String), Boolean]
-
-        def cachedJarEntryExists(jarPath: String, entryPath: String): Boolean =
-          jarEntryExistsCache.getOrElseUpdate(
-            (jarPath, entryPath),
-            jarEntryExists(jarPath, entryPath),
-          )
-
         def classifyOrigin(
             s: Symbol,
             owner: Symbol,
@@ -697,16 +1132,16 @@ object CodehopTastyBridge {
           ).flatten
           val (kind, containerOpt, entryOpt, jdkModOpt) = afCandidates.headOption match {
             case None => ("UNKNOWN", None, None, None)
-            case Some(af) => classifyAbstractFile(af, workspaceClassDirs, req.workspaceRoot, req.platform)
+            case Some(af) => classifyAbstractFile(af, workspaceClassDirs, workspaceRoot, platform)
           }
           val normalizedEntry =
             normalizeJvmTastyOriginEntry(
-              platform = req.platform,
+              platform = platform,
               originKind = kind,
               containerOpt = containerOpt,
               entryOpt = entryOpt,
               binaryOwner = binaryOwner,
-              jarHasEntry = cachedJarEntryExists,
+              jarHasEntry = zipCache.entryExists,
             )
           (kind, containerOpt, normalizedEntry, jdkModOpt)
         }
@@ -820,17 +1255,18 @@ object CodehopTastyBridge {
 
         val traverser = new TreeTraverser {
           override def traverseTree(tree: Tree)(owner: Symbol): Unit = {
-            if (timedOut || boundExceeded) return
-            visited += 1
-            if (visited > MaxVisitedNodes) {
-              boundExceeded = true
+            if (batchTimedOut || docState.timedOut || docState.boundExceeded) return
+            docState.visited += 1
+            if (docState.visited > MaxVisitedNodes) {
+              docState.boundExceeded = true
               return
             }
             if (
-              (visited & 1023) == 0 &&
+              (docState.visited & 1023) == 0 &&
               (Thread.currentThread().isInterrupted || System.nanoTime() > deadlineNanos)
             ) {
-              timedOut = true
+              batchTimedOut = true
+              docState.timedOut = true
               return
             }
             if (isHandled(tree)) return
@@ -848,7 +1284,7 @@ object CodehopTastyBridge {
                     val rs = if (isMac) "SCALA3_MACRO_EXPANSION" else "SCALA3_INLINE_EXPANSION"
                     (tokSpan, exprSpan) match {
                       case (Some((ts, te)), Some((es, ee))) =>
-                        inlineds += InlinedSpan(ts, te, es, ee, st, rs)
+                        docState.inlineds += InlinedSpan(ts, te, es, ee, st, rs)
                         // Traverse argument expressions in bindings / callTree that lie strictly outside tokSpan.
                         bindings.foreach { b =>
                           spanOf(b).foreach { case (bs, be) =>
@@ -877,8 +1313,11 @@ object CodehopTastyBridge {
                     val allocStart = spanOf(n).map(_._1).getOrElse(tokSpan.map(_._1).getOrElse(-1))
                     (tokSpan, exprSpan) match {
                       case (Some((ts, te)), Some((es, ee))) =>
-                        buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
-                          candidates += CallCandidate(ts, te, es, ee, allocStart, c)
+                        val matchStart = if (allocStart >= 0) math.min(allocStart, ts) else ts
+                        if (docState.hasRequestedOffsetIn(matchStart, te)) {
+                          buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
+                            docState.candidates += CallCandidate(ts, te, es, ee, allocStart, c)
+                          }
                         }
                       case _ => ()
                     }
@@ -902,12 +1341,12 @@ object CodehopTastyBridge {
                     (tokSpan, exprSpan) match {
                       case (Some((ts, te)), Some((es, ee))) =>
                         if (sym.flags.is(Flags.Macro)) {
-                          inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                          docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
                         } else if (sym.flags.is(Flags.Inline)) {
-                          inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                        } else {
+                          docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                        } else if (docState.hasRequestedOffsetIn(ts, te)) {
                           buildCallable(sym, qualOpt = Some(qual), insertedApply = insertedApply).foreach { c =>
-                            candidates += CallCandidate(ts, te, es, ee, ts, c)
+                            docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
                           }
                         }
                       case _ => ()
@@ -925,12 +1364,12 @@ object CodehopTastyBridge {
                     (tokSpan, exprSpan) match {
                       case (Some((ts, te)), Some((es, ee))) =>
                         if (sym.flags.is(Flags.Macro)) {
-                          inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                          docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
                         } else if (sym.flags.is(Flags.Inline)) {
-                          inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                        } else {
+                          docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                        } else if (docState.hasRequestedOffsetIn(ts, te)) {
                           buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
-                            candidates += CallCandidate(ts, te, es, ee, ts, c)
+                            docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
                           }
                         }
                       case _ => ()
@@ -953,12 +1392,12 @@ object CodehopTastyBridge {
                     (tokSpan, exprSpan) match {
                       case (Some((ts, te)), Some((es, ee))) =>
                         if (sym.flags.is(Flags.Macro)) {
-                          inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                          docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
                         } else if (sym.flags.is(Flags.Inline)) {
-                          inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                        } else {
+                          docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                        } else if (docState.hasRequestedOffsetIn(ts, te)) {
                           buildCallable(sym, qualOpt = Some(qual), insertedApply = false).foreach { c =>
-                            candidates += CallCandidate(ts, te, es, ee, ts, c)
+                            docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
                           }
                         }
                       case _ => ()
@@ -975,12 +1414,12 @@ object CodehopTastyBridge {
                     (tokSpan, exprSpan) match {
                       case (Some((ts, te)), Some((es, ee))) =>
                         if (sym.flags.is(Flags.Macro)) {
-                          inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                          docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
                         } else if (sym.flags.is(Flags.Inline)) {
-                          inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                        } else {
+                          docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                        } else if (docState.hasRequestedOffsetIn(ts, te)) {
                           buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
-                            candidates += CallCandidate(ts, te, es, ee, ts, c)
+                            docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
                           }
                         }
                       case _ => ()
@@ -1000,12 +1439,12 @@ object CodehopTastyBridge {
                 (tokSpan, exprSpan) match {
                   case (Some((ts, te)), Some((es, ee))) =>
                     if (sym.flags.is(Flags.Macro)) {
-                      inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                      docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
                     } else if (sym.flags.is(Flags.Inline)) {
-                      inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                    } else {
+                      docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                    } else if (docState.hasRequestedOffsetIn(ts, te)) {
                       buildCallable(sym, qualOpt = Some(qual), insertedApply = false).foreach { c =>
-                        candidates += CallCandidate(ts, te, es, ee, ts, c)
+                        docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
                       }
                     }
                   case _ => ()
@@ -1019,12 +1458,12 @@ object CodehopTastyBridge {
                 val sym = id.symbol
                 spanOf(id).foreach { case (ts, te) =>
                   if (sym.flags.is(Flags.Macro)) {
-                    inlineds += InlinedSpan(ts, te, ts, te, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                    docState.inlineds += InlinedSpan(ts, te, ts, te, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
                   } else if (sym.flags.is(Flags.Inline)) {
-                    inlineds += InlinedSpan(ts, te, ts, te, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                  } else {
+                    docState.inlineds += InlinedSpan(ts, te, ts, te, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                  } else if (docState.hasRequestedOffsetIn(ts, te)) {
                     buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
-                      candidates += CallCandidate(ts, te, ts, te, ts, c)
+                      docState.candidates += CallCandidate(ts, te, ts, te, ts, c)
                     }
                   }
                 }
@@ -1062,33 +1501,118 @@ object CodehopTastyBridge {
       }
     }
 
-    val driver = new Driver {
-      override protected def newCompiler(using Context): Compiler =
-        new TASTYCompiler {
-          override def phases: List[List[Phase]] =
-            List(List(new ReadTasty), List(inspectionPhase))
-        }
-    }
-
-    val cpEntries = (req.outputRoot :: req.classpath).filter(_.nonEmpty).distinct
-    val args = Array("-from-tasty", "-classpath", cpEntries.mkString(File.pathSeparator)) ++ req.tastyFiles.toArray
     val reporter = new StoreReporter(null, false)
-    driver.process(args, reporter, null)
+    var batchException: Option[Throwable] = None
 
-    if (timedOut) {
-      errorResponseJson("TIMEOUT", "TASTY_INSPECTION_TIMEOUT")
-    } else if (boundExceeded) {
-      errorResponseJson("UNAVAILABLE", "DOCUMENT_FACT_BOUND")
-    } else if (staleProduct) {
-      errorResponseJson("AMBIGUOUS_TREE", "STALE_TASTY_SPAN")
-    } else if (unitsInspected == 0 || reporter.hasErrors) {
-      val msg =
-        if (reporter.hasErrors) "TASTY_READ_ERROR"
-        else "NO_TASTY_UNITS_LOADED"
-      errorResponseJson("UNAVAILABLE", msg)
-    } else {
-      renderResultsJson(req.positions, lineStarts, code.length, candidates, inlineds)
+    if (batchTastyFiles.nonEmpty) {
+      if (Thread.currentThread().isInterrupted || System.nanoTime() > deadlineNanos) {
+        batchTimedOut = true
+      } else {
+        val driver = new Driver {
+          override protected def newCompiler(using Context): Compiler =
+            new TASTYCompiler {
+              override def phases: List[List[Phase]] =
+                List(List(trackingReadTasty), List(inspectionPhase))
+            }
+        }
+
+        val cpEntries = (outputRoot :: classpath).filter(e => e != null && e.nonEmpty).distinct
+        val args = Array("-from-tasty", "-classpath", cpEntries.mkString(File.pathSeparator)) ++ batchTastyFiles.toArray
+        try {
+          driver.process(args, reporter, null)
+        } catch {
+          case NonFatal(t) =>
+            batchException = Some(t)
+        }
+      }
     }
+
+    // Per-document error isolation: in a multi-doc batch, a single corrupt/unreadable
+    // .tasty file must never poison healthy sibling documents.
+    val needsFullIsolation =
+      allowSingleDocFallback && docs.size > 1 && !batchTimedOut &&
+        (batchException.nonEmpty || reporter.hasErrors || unmappedUnits > 0)
+
+    def outcomeFromState(
+        st: DocState,
+        expectedUnits: Int,
+        errFlag: Boolean,
+        excOpt: Option[Throwable],
+    ): DocOutcome = {
+      val codeLen = st.doc.sourceText.length
+      if (st.colliding) {
+        DocOutcome(st.doc.uri, "AMBIGUOUS_TREE", Some("DUPLICATE_TASTY_FILE_IN_BATCH"), st.doc.positions, st.lineStarts, codeLen, st.candidates, st.inlineds)
+      } else if (
+        st.timedOut ||
+          (batchTimedOut && (st.unitsInspected < expectedUnits || st.emptyTreeUnits > 0 || unmappedUnits > 0))
+      ) {
+        DocOutcome(st.doc.uri, "TIMEOUT", Some("TASTY_INSPECTION_TIMEOUT"), st.doc.positions, st.lineStarts, codeLen, st.candidates, st.inlineds)
+      } else if (st.boundExceeded) {
+        DocOutcome(st.doc.uri, "UNAVAILABLE", Some("DOCUMENT_FACT_BOUND"), st.doc.positions, st.lineStarts, codeLen, st.candidates, st.inlineds)
+      } else if (st.staleProduct) {
+        DocOutcome(st.doc.uri, "AMBIGUOUS_TREE", Some("STALE_TASTY_SPAN"), st.doc.positions, st.lineStarts, codeLen, st.candidates, st.inlineds)
+      } else if (excOpt.nonEmpty) {
+        val t = excOpt.get
+        DocOutcome(
+          st.doc.uri,
+          "UNAVAILABLE",
+          Some(s"BRIDGE_EXCEPTION:${t.getClass.getSimpleName}:${Option(t.getMessage).getOrElse("")}"),
+          st.doc.positions,
+          st.lineStarts,
+          codeLen,
+          st.candidates,
+          st.inlineds,
+        )
+      } else if (st.emptyTreeUnits > 0) {
+        DocOutcome(st.doc.uri, "UNAVAILABLE", Some("TASTY_EMPTY_TREE"), st.doc.positions, st.lineStarts, codeLen, st.candidates, st.inlineds)
+      } else if (st.unitsInspected == 0 || errFlag) {
+        val msg = if (errFlag) "TASTY_READ_ERROR" else "NO_TASTY_UNITS_LOADED"
+        DocOutcome(st.doc.uri, "UNAVAILABLE", Some(msg), st.doc.positions, st.lineStarts, codeLen, st.candidates, st.inlineds)
+      } else {
+        DocOutcome(st.doc.uri, "AVAILABLE", None, st.doc.positions, st.lineStarts, codeLen, st.candidates, st.inlineds)
+      }
+    }
+
+    val outcomes = new Array[DocOutcome](docs.size)
+    var i = 0
+    while (i < docs.size) {
+      val st = docStates(i)
+      val expectedUnits = dedupedTastyByDoc(i).size
+      val hasTasty = expectedUnits > 0
+      if (st.colliding || !hasTasty) {
+        outcomes(i) = outcomeFromState(st, expectedUnits = expectedUnits, errFlag = false, excOpt = None)
+      } else if (needsFullIsolation) {
+        outcomes(i) = runSingleDocOutcome(
+          doc = docs(i),
+          platform = platform,
+          classpath = classpath,
+          outputRoot = outputRoot,
+          workspaceRoot = workspaceRoot,
+          deadlineNanos = deadlineNanos,
+          zipCache = zipCache,
+          workspaceClassDirs = workspaceClassDirs,
+        )
+      } else if (
+        allowSingleDocFallback && docs.size > 1 && !batchTimedOut &&
+        !st.timedOut && !st.boundExceeded && !st.staleProduct &&
+        (st.unitsInspected < expectedUnits || st.emptyTreeUnits > 0)
+      ) {
+        outcomes(i) = runSingleDocOutcome(
+          doc = docs(i),
+          platform = platform,
+          classpath = classpath,
+          outputRoot = outputRoot,
+          workspaceRoot = workspaceRoot,
+          deadlineNanos = deadlineNanos,
+          zipCache = zipCache,
+          workspaceClassDirs = workspaceClassDirs,
+        )
+      } else {
+        outcomes(i) = outcomeFromState(st, expectedUnits = expectedUnits, errFlag = reporter.hasErrors, excOpt = batchException)
+      }
+      i += 1
+    }
+    outcomes.toIndexedSeq
   }
 
   private def safeAssociatedFile(sym: Symbols.Symbol)(using Context): Option[AbstractFile] =
@@ -1213,21 +1737,6 @@ object CodehopTastyBridge {
     }
   }
 
-  private def jarEntryExists(jarPath: String, entryPath: String): Boolean = {
-    var zf: ZipFile = null
-    try {
-      zf = new ZipFile(jarPath)
-      zf.getEntry(entryPath) != null
-    } catch {
-      case _: Throwable => false
-    } finally {
-      if (zf != null) {
-        try zf.close()
-        catch { case _: Throwable => () }
-      }
-    }
-  }
-
   private def dirEntryExists(dirPath: String, entryPath: String): Boolean =
     try new File(dirPath, entryPath).isFile
     catch { case _: Throwable => false }
@@ -1307,6 +1816,50 @@ object CodehopTastyBridge {
     val found = java.util.Arrays.binarySearch(lineStarts, clamped)
     val line = if (found >= 0) found else -found - 2
     LspPos(line, clamped - lineStarts(line))
+  }
+
+  private def renderSingleOutcomeJson(out: DocOutcome): String =
+    if (out.status != "AVAILABLE") {
+      errorResponseJson(out.status, out.reason.getOrElse("TASTY_INSPECTION_FAILED"))
+    } else {
+      renderResultsJson(out.positions, out.lineStarts, out.codeLength, out.candidates, out.inlineds)
+    }
+
+  private def renderBatchResponseJson(
+      status: String,
+      reason: Option[String],
+      outcomes: IndexedSeq[DocOutcome],
+  ): String = {
+    val sb = new java.lang.StringBuilder()
+    sb.append("{\"status\":"); writeStr(sb, status)
+    sb.append(",\"reason\":"); writeOptStr(sb, reason)
+    sb.append(",\"documents\":[")
+    var firstDoc = true
+    var i = 0
+    while (i < outcomes.length) {
+      if (!firstDoc) sb.append(',')
+      firstDoc = false
+      appendBatchDocOutcome(sb, outcomes(i))
+      i += 1
+    }
+    sb.append("]}")
+    sb.toString
+  }
+
+  private def appendBatchDocOutcome(sb: java.lang.StringBuilder, out: DocOutcome): Unit = {
+    sb.append("{\"uri\":"); writeStr(sb, out.uri)
+    sb.append(",\"status\":"); writeStr(sb, out.status)
+    sb.append(",\"reason\":"); writeOptStr(sb, out.reason)
+    sb.append(",\"results\":[")
+    if (out.status == "AVAILABLE") {
+      var first = true
+      out.positions.foreach { reqPos =>
+        if (!first) sb.append(',')
+        first = false
+        appendPositionResult(sb, reqPos, out.lineStarts, out.codeLength, out.candidates, out.inlineds)
+      }
+    }
+    sb.append("]}")
   }
 
   private def renderResultsJson(
@@ -1667,16 +2220,22 @@ object CodehopTastyBridge {
     }
   }
 
+  private def parsePositions(raw: Any): List[LspPos] =
+    Option(raw)
+      .map(_.asInstanceOf[List[Any]])
+      .getOrElse(Nil)
+      .map { elem =>
+        val m = elem.asInstanceOf[Map[String, Any]]
+        LspPos(m("line").asInstanceOf[Long].toInt, m("character").asInstanceOf[Long].toInt)
+      }
+
   private def parseRequest(json: String): Request = {
     val obj = new MiniJson(json).parseValue().asInstanceOf[Map[String, Any]]
     def str(k: String): String = Option(obj.getOrElse(k, null)).map(_.toString).getOrElse("")
     def strList(k: String): List[String] =
-      obj.getOrElse(k, Nil).asInstanceOf[List[Any]].map(_.toString)
-    val positions = obj.getOrElse("positions", Nil).asInstanceOf[List[Any]].map { elem =>
-      val m = elem.asInstanceOf[Map[String, Any]]
-      LspPos(m("line").asInstanceOf[Long].toInt, m("character").asInstanceOf[Long].toInt)
-    }
-    val timeoutMs = obj.get("timeoutMs").map(_.asInstanceOf[Long]).getOrElse(30000L)
+      Option(obj.getOrElse(k, null)).map(_.asInstanceOf[List[Any]].map(_.toString)).getOrElse(Nil)
+    val positions = parsePositions(obj.getOrElse("positions", Nil))
+    val timeoutMs = obj.get("timeoutMs").filter(_ != null).map(_.asInstanceOf[Long]).getOrElse(30000L)
     Request(
       uri = str("uri"),
       sourceText = str("sourceText"),
@@ -1687,6 +2246,35 @@ object CodehopTastyBridge {
       tastyFiles = strList("tastyFiles"),
       positions = positions,
       timeoutMs = timeoutMs,
+    )
+  }
+
+  private def parseBatchRequest(json: String): BatchRequest = {
+    val obj = new MiniJson(json).parseValue().asInstanceOf[Map[String, Any]]
+    def str(m: Map[String, Any], k: String): String =
+      Option(m.getOrElse(k, null)).map(_.toString).getOrElse("")
+    def strList(m: Map[String, Any], k: String): List[String] =
+      Option(m.getOrElse(k, null)).map(_.asInstanceOf[List[Any]].map(_.toString)).getOrElse(Nil)
+    val timeoutMs = obj.get("timeoutMs").filter(_ != null).map(_.asInstanceOf[Long]).getOrElse(30000L)
+    val docs = Option(obj.getOrElse("documents", null))
+      .map(_.asInstanceOf[List[Any]])
+      .getOrElse(Nil)
+      .map { elem =>
+        val dm = elem.asInstanceOf[Map[String, Any]]
+        BatchDoc(
+          uri = str(dm, "uri"),
+          sourceText = str(dm, "sourceText"),
+          tastyFiles = strList(dm, "tastyFiles"),
+          positions = parsePositions(dm.getOrElse("positions", Nil)),
+        )
+      }
+    BatchRequest(
+      platform = str(obj, "platform"),
+      classpath = strList(obj, "classpath"),
+      outputRoot = str(obj, "outputRoot"),
+      workspaceRoot = str(obj, "workspaceRoot"),
+      timeoutMs = timeoutMs,
+      documents = docs,
     )
   }
 }

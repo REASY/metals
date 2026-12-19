@@ -8,6 +8,8 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util as ju
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
@@ -30,6 +32,7 @@ import scala.meta.pc.CancelToken
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 
 /**
  * Producer B: Demand-driven callsite selection evidence for Scala 3 targets
@@ -49,6 +52,7 @@ final class Scala3TastySelectionProvider(
   private final class CachedLoader(
       val loader: URLClassLoader,
       val inspectMethod: java.lang.reflect.Method,
+      val inspectBatchMethod: java.lang.reflect.Method,
   ) {
     private val inFlight = new AtomicInteger(0)
     private val retired = new AtomicBoolean(false)
@@ -72,8 +76,9 @@ final class Scala3TastySelectionProvider(
   }
 
   private final case class TastySourceCacheEntry(
-      mtimeMillis: Long,
+      mtime: FileTime,
       sizeBytes: Long,
+      fileKey: Option[AnyRef],
       sourcePath: Option[String],
   )
 
@@ -218,7 +223,8 @@ final class Scala3TastySelectionProvider(
               cl,
             )
             val method = cls.getMethod("inspect", classOf[String])
-            val cached = new CachedLoader(cl, method)
+            val batchMethod = cls.getMethod("inspectBatch", classOf[String])
+            val cached = new CachedLoader(cl, method, batchMethod)
             cached.tryAcquire()
             loaderCache.put(key, cached)
             Right(cached)
@@ -257,6 +263,7 @@ final class Scala3TastySelectionProvider(
       limits: ScalaCallsiteSelectionEvidence.EffectiveLimits,
       cancelToken: CancelToken,
   )(using ExecutionContext): Future[ScalaCallsiteSelectionDocumentResult] = {
+    val deadlineNanos = System.nanoTime() + limits.timeoutMs.toLong * 1000000L
     cancelToken.checkCanceled()
     if (!Files.isDirectory(outputRootPath)) {
       return Future.successful(
@@ -355,83 +362,41 @@ final class Scala3TastySelectionProvider(
                   compilerOptionsHash = compilerOptionsHash,
                 )
 
-                val reqObj = new JsonObject()
-                reqObj.addProperty("uri", docReq.uri)
-                reqObj.addProperty("sourceText", sourceText)
-                reqObj.addProperty("platform", platform)
-                val cpArr = new JsonArray()
-                classpathEntries.foreach(cpArr.add)
-                reqObj.add("classpath", cpArr)
-                reqObj.addProperty("outputRoot", normOutputRoot)
-                reqObj.addProperty("workspaceRoot", normWorkspaceRoot)
-                val tastyArr = new JsonArray()
-                tastyAbsPaths.foreach(tastyArr.add)
-                reqObj.add("tastyFiles", tastyArr)
-                val posArr = new JsonArray()
-                docReq.positions.asScala.foreach { p =>
-                  val po = new JsonObject()
-                  po.addProperty("line", p.getLine)
-                  po.addProperty("character", p.getCharacter)
-                  posArr.add(po)
-                }
-                reqObj.add("positions", posArr)
-                reqObj.addProperty("timeoutMs", limits.timeoutMs.toLong)
-
-                val reqJson = reqObj.toString
-                val taskFuture = getOrCreateExecutor().submit(
-                  new Callable[String] {
-                    override def call(): String = {
-                      val prevCl = Thread.currentThread().getContextClassLoader
-                      Thread.currentThread().setContextClassLoader(bridge.loader)
-                      try {
-                        bridge.inspectMethod
-                          .invoke(null, reqJson)
-                          .asInstanceOf[String]
-                      } finally {
-                        Thread.currentThread().setContextClassLoader(prevCl)
-                      }
-                    }
-                  }
-                )
-                cancelToken.onCancel().thenAccept { canceled =>
-                  if (canceled == java.lang.Boolean.TRUE) {
-                    taskFuture.cancel(true)
-                  }
-                }
-
+                val remainingMs =
+                  (deadlineNanos - System.nanoTime()) / 1000000L
                 val responseJsonOpt: Either[(String, String), String] =
-                  try {
-                    Right(
-                      taskFuture.get(
-                        limits.timeoutMs.toLong,
-                        TimeUnit.MILLISECONDS,
-                      )
+                  if (remainingMs <= 0L) {
+                    Left(("TIMEOUT", "TASTY_INSPECTION_TIMEOUT"))
+                  } else {
+                    val reqObj = new JsonObject()
+                    reqObj.addProperty("uri", docReq.uri)
+                    reqObj.addProperty("sourceText", sourceText)
+                    reqObj.addProperty("platform", platform)
+                    val cpArr = new JsonArray()
+                    classpathEntries.foreach(cpArr.add)
+                    reqObj.add("classpath", cpArr)
+                    reqObj.addProperty("outputRoot", normOutputRoot)
+                    reqObj.addProperty("workspaceRoot", normWorkspaceRoot)
+                    val tastyArr = new JsonArray()
+                    tastyAbsPaths.foreach(tastyArr.add)
+                    reqObj.add("tastyFiles", tastyArr)
+                    val posArr = new JsonArray()
+                    docReq.positions.asScala.foreach { p =>
+                      val po = new JsonObject()
+                      po.addProperty("line", p.getLine)
+                      po.addProperty("character", p.getCharacter)
+                      posArr.add(po)
+                    }
+                    reqObj.add("positions", posArr)
+                    reqObj.addProperty("timeoutMs", remainingMs)
+
+                    invokeBridge(
+                      bridge = bridge,
+                      method = bridge.inspectMethod,
+                      payloadJson = reqObj.toString,
+                      timeoutMs = remainingMs,
+                      cancelToken = cancelToken,
                     )
-                  } catch {
-                    case _: java.util.concurrent.TimeoutException =>
-                      taskFuture.cancel(true)
-                      Left(("TIMEOUT", "TASTY_INSPECTION_TIMEOUT"))
-                    case _: java.util.concurrent.CancellationException =>
-                      taskFuture.cancel(true)
-                      Left(("TIMEOUT", "TASTY_INSPECTION_CANCELED"))
-                    case e: java.util.concurrent.ExecutionException =>
-                      val cause = Option(e.getCause).getOrElse(e)
-                      scribe.warn("CodehopTastyBridge execution failed", cause)
-                      Left(
-                        (
-                          "UNAVAILABLE",
-                          s"TASTY_BRIDGE_ERROR:${cause.getClass.getSimpleName}",
-                        )
-                      )
-                    case NonFatal(e) =>
-                      taskFuture.cancel(true)
-                      scribe.warn("CodehopTastyBridge invocation failed", e)
-                      Left(
-                        (
-                          "UNAVAILABLE",
-                          s"TASTY_BRIDGE_ERROR:${e.getClass.getSimpleName}",
-                        )
-                      )
                   }
 
                 val workspaceClassDirs =
@@ -470,6 +435,436 @@ final class Scala3TastySelectionProvider(
     }
   }
 
+  /**
+   * Inspect a batch of verified Scala 3 documents against compiled `.tasty`
+   * products under `outputRoot` using a single `outputRoot` directory walk and
+   * a single `CodehopTastyBridge.inspectBatch` invocation.
+   */
+  def inspectBatch(
+      docs: Seq[BatchDocumentInput],
+      buildTargetId: String,
+      scalaVersion: String,
+      platform: String,
+      compilerJars: Seq[Path],
+      classpathEntries: Seq[String],
+      compilerOptions: Seq[String],
+      outputRootPath: Path,
+      targetBaseDir: Option[Path],
+      limits: ScalaCallsiteSelectionEvidence.EffectiveLimits,
+      cancelToken: CancelToken,
+  )(using ExecutionContext): Future[Seq[ScalaCallsiteSelectionDocumentResult]] = {
+    if (docs.isEmpty) return Future.successful(Seq.empty)
+    val deadlineNanos = System.nanoTime() + limits.timeoutMs.toLong * 1000000L
+    cancelToken.checkCanceled()
+    if (!Files.isDirectory(outputRootPath)) {
+      return Future.successful(
+        docs.map { d =>
+          ScalaCallsiteSelectionEvidence.unavailableDocument(
+            d.docReq,
+            "PRODUCT_ABSENT",
+            "OUTPUT_ROOT_ABSENT",
+            Some(d.verifiedMd5),
+            Some(d.verifiedSha256),
+          )
+        }
+      )
+    }
+
+    val batchDiscovery = discoverTastyProductsBatch(
+      outputRootPath = outputRootPath,
+      docs = docs,
+      workspaceRoot = workspace.toNIO.toAbsolutePath.normalize(),
+      targetBaseDir = targetBaseDir.map(_.toAbsolutePath.normalize()),
+      maxProducts = limits.maxProducts,
+    )
+
+    batchDiscovery match {
+      case Left((status, reason)) =>
+        Future.successful(
+          docs.map { d =>
+            ScalaCallsiteSelectionEvidence.unavailableDocument(
+              d.docReq,
+              status,
+              reason,
+              Some(d.verifiedMd5),
+              Some(d.verifiedSha256),
+            )
+          }
+        )
+      case Right(perDocMatches) =>
+        val resultsArray =
+          new Array[ScalaCallsiteSelectionDocumentResult](docs.size)
+        val submitted =
+          mutable.ArrayBuffer
+            .empty[(Int, BatchDocumentInput, List[(String, Path)])]
+        var i = 0
+        while (i < docs.size) {
+          val d = docs(i)
+          perDocMatches(i) match {
+            case Left((status, reason)) =>
+              resultsArray(i) =
+                ScalaCallsiteSelectionEvidence.unavailableDocument(
+                  d.docReq,
+                  status,
+                  reason,
+                  Some(d.verifiedMd5),
+                  Some(d.verifiedSha256),
+                )
+            case Right(Nil) =>
+              resultsArray(i) =
+                ScalaCallsiteSelectionEvidence.unavailableDocument(
+                  d.docReq,
+                  "PRODUCT_ABSENT",
+                  "TASTY_PRODUCT_ABSENT",
+                  Some(d.verifiedMd5),
+                  Some(d.verifiedSha256),
+                )
+            case Right(matchedProducts) =>
+              submitted += ((i, d, matchedProducts))
+          }
+          i += 1
+        }
+
+        if (submitted.isEmpty) {
+          Future.successful(resultsArray.toSeq)
+        } else if (System.nanoTime() >= deadlineNanos) {
+          submitted.foreach { case (idx, d, _) =>
+            resultsArray(idx) =
+              ScalaCallsiteSelectionEvidence.unavailableDocument(
+                d.docReq,
+                "TIMEOUT",
+                "TASTY_INSPECTION_TIMEOUT",
+                Some(d.verifiedMd5),
+                Some(d.verifiedSha256),
+              )
+          }
+          Future.successful(resultsArray.toSeq)
+        } else {
+          acquireBridge(scalaVersion, compilerJars) match {
+            case Left(reason) =>
+              submitted.foreach { case (idx, d, _) =>
+                resultsArray(idx) =
+                  ScalaCallsiteSelectionEvidence.unavailableDocument(
+                    d.docReq,
+                    "UNAVAILABLE",
+                    reason,
+                    Some(d.verifiedMd5),
+                    Some(d.verifiedSha256),
+                  )
+              }
+              Future.successful(resultsArray.toSeq)
+            case Right(bridge) =>
+              Future {
+                try {
+                  cancelToken.checkCanceled()
+                  val normOutputRoot =
+                    outputRootPath.toAbsolutePath
+                      .normalize()
+                      .toString
+                      .replace('\\', '/')
+                  val normWorkspaceRoot =
+                    workspace.toNIO.toAbsolutePath
+                      .normalize()
+                      .toString
+                      .replace('\\', '/')
+                  val classpathHash =
+                    ScalaCallsiteSelectionEvidence.hashClasspathEntries(
+                      classpathEntries
+                    )
+                  val compilerOptionsHash =
+                    ScalaCallsiteSelectionEvidence.hashCompilerOptions(
+                      compilerOptions
+                    )
+                  val workspaceClassDirs =
+                    collectWorkspaceClassDirs(
+                      normOutputRoot,
+                      classpathEntries,
+                      normWorkspaceRoot,
+                    )
+
+                  val docsArr = new JsonArray()
+                  val readySubmitted =
+                    mutable.ArrayBuffer
+                      .empty[(Int, BatchDocumentInput, ScalaCallsiteSelectionCompilerProduct)]
+
+                  var j = 0
+                  while (j < submitted.size) {
+                    val (origIdx, docInput, matchedProducts) = submitted(j)
+                    val sortedProducts = matchedProducts.sortBy(_._1)
+                    val productPaths =
+                      new ju.ArrayList[String](sortedProducts.size)
+                    val productSha256s = new ju.LinkedHashMap[String, String]()
+                    val tastyArr = new JsonArray()
+                    val digestTry = Try {
+                      sortedProducts.foreach { case (relPath, fullPath) =>
+                        productPaths.add(relPath)
+                        val bytes = Files.readAllBytes(fullPath)
+                        productSha256s.put(
+                          relPath,
+                          ScalaCallsiteSelectionEvidence.sha256Prefixed(bytes),
+                        )
+                        tastyArr.add(
+                          fullPath.toAbsolutePath.normalize().toString
+                        )
+                      }
+                    }
+                    if (digestTry.isFailure) {
+                      resultsArray(origIdx) =
+                        ScalaCallsiteSelectionEvidence.unavailableDocument(
+                          docInput.docReq,
+                          "UNAVAILABLE",
+                          "TASTY_PRODUCT_READ_ERROR",
+                          Some(docInput.verifiedMd5),
+                          Some(docInput.verifiedSha256),
+                        )
+                    } else {
+                      val compilerProduct = ScalaCallsiteSelectionCompilerProduct(
+                        buildTargetId = buildTargetId,
+                        compilerVersion = scalaVersion,
+                        sourceSha256 = docInput.verifiedSha256,
+                        outputRoot = normOutputRoot,
+                        productPaths = productPaths,
+                        productSha256s = productSha256s,
+                        classpathHash = classpathHash,
+                        compilerOptionsHash = compilerOptionsHash,
+                      )
+                      readySubmitted += ((origIdx, docInput, compilerProduct))
+                      val docObj = new JsonObject()
+                      docObj.addProperty("uri", docInput.docReq.uri)
+                      docObj.addProperty("sourceText", docInput.sourceText)
+                      docObj.add("tastyFiles", tastyArr)
+                      val posArr = new JsonArray()
+                      docInput.docReq.positions.asScala.foreach { p =>
+                        val po = new JsonObject()
+                        po.addProperty("line", p.getLine)
+                        po.addProperty("character", p.getCharacter)
+                        posArr.add(po)
+                      }
+                      docObj.add("positions", posArr)
+                      docsArr.add(docObj)
+                    }
+                    j += 1
+                  }
+
+                  def failAllSubmitted(status: String, reason: String): Unit = {
+                    var k = 0
+                    while (k < readySubmitted.size) {
+                      val (origIdx, d, _) = readySubmitted(k)
+                      resultsArray(origIdx) =
+                        ScalaCallsiteSelectionEvidence.unavailableDocument(
+                          d.docReq,
+                          status,
+                          reason,
+                          Some(d.verifiedMd5),
+                          Some(d.verifiedSha256),
+                        )
+                      k += 1
+                    }
+                  }
+
+                  if (readySubmitted.nonEmpty) {
+                    val remainingMs =
+                      (deadlineNanos - System.nanoTime()) / 1000000L
+                    val responseJsonOpt: Either[(String, String), String] =
+                      if (remainingMs <= 0L) {
+                        Left(("TIMEOUT", "TASTY_INSPECTION_TIMEOUT"))
+                      } else {
+                        val batchObj = new JsonObject()
+                        batchObj.addProperty("platform", platform)
+                        val cpArr = new JsonArray()
+                        classpathEntries.foreach(cpArr.add)
+                        batchObj.add("classpath", cpArr)
+                        batchObj.addProperty("outputRoot", normOutputRoot)
+                        batchObj.addProperty("workspaceRoot", normWorkspaceRoot)
+                        batchObj.addProperty("timeoutMs", remainingMs)
+                        batchObj.add("documents", docsArr)
+
+                        invokeBridge(
+                          bridge = bridge,
+                          method = bridge.inspectBatchMethod,
+                          payloadJson = batchObj.toString,
+                          timeoutMs = remainingMs,
+                          cancelToken = cancelToken,
+                        )
+                      }
+
+                    responseJsonOpt match {
+                      case Left((st, reason)) =>
+                        failAllSubmitted(st, reason)
+                      case Right(responseJson)
+                          if responseJson == null || responseJson.isEmpty =>
+                        failAllSubmitted("UNAVAILABLE", "EMPTY_PRODUCER_PAYLOAD")
+                      case Right(responseJson) =>
+                        Try(
+                          JsonParser.parseString(responseJson).getAsJsonObject
+                        ).toOption match {
+                          case None =>
+                            failAllSubmitted(
+                              "UNAVAILABLE",
+                              "MALFORMED_PRODUCER_PAYLOAD",
+                            )
+                          case Some(rootObj) =>
+                            val topStatus =
+                              if (
+                                rootObj.has("status") && !rootObj
+                                  .get("status")
+                                  .isJsonNull
+                              )
+                                rootObj.get("status").getAsString
+                              else "UNAVAILABLE"
+                            val topReason =
+                              if (
+                                rootObj.has("reason") && !rootObj
+                                  .get("reason")
+                                  .isJsonNull
+                              )
+                                rootObj.get("reason").getAsString
+                              else "TASTY_BATCH_FAILED"
+                            if (topStatus != "AVAILABLE") {
+                              failAllSubmitted(topStatus, topReason)
+                            } else if (
+                              !rootObj.has("documents") || !rootObj
+                                .get("documents")
+                                .isJsonArray
+                            ) {
+                              failAllSubmitted(
+                                "UNAVAILABLE",
+                                "MALFORMED_PRODUCER_PAYLOAD",
+                              )
+                            } else {
+                              val respDocs = rootObj.getAsJsonArray("documents")
+                              if (respDocs.size() != readySubmitted.size) {
+                                failAllSubmitted(
+                                  "UNAVAILABLE",
+                                  "INCOMPLETE_BATCH_DOCUMENT_CENSUS",
+                                )
+                              } else {
+                                var k = 0
+                                while (k < readySubmitted.size) {
+                                  val (origIdx, d, compilerProduct) =
+                                    readySubmitted(k)
+                                  val elem = respDocs.get(k)
+                                  if (elem == null || !elem.isJsonObject) {
+                                    resultsArray(origIdx) =
+                                      ScalaCallsiteSelectionEvidence
+                                        .unavailableDocument(
+                                          d.docReq,
+                                          "UNAVAILABLE",
+                                          "MALFORMED_PRODUCER_PAYLOAD",
+                                          Some(d.verifiedMd5),
+                                          Some(d.verifiedSha256),
+                                        )
+                                  } else {
+                                    val docObj = elem.getAsJsonObject
+                                    val respUri =
+                                      if (
+                                        docObj.has("uri") && !docObj
+                                          .get("uri")
+                                          .isJsonNull
+                                      )
+                                        docObj.get("uri").getAsString
+                                      else ""
+                                    if (respUri != d.docReq.uri) {
+                                      resultsArray(origIdx) =
+                                        ScalaCallsiteSelectionEvidence
+                                          .unavailableDocument(
+                                            d.docReq,
+                                            "UNAVAILABLE",
+                                            "BATCH_DOCUMENT_URI_MISMATCH",
+                                            Some(d.verifiedMd5),
+                                            Some(d.verifiedSha256),
+                                          )
+                                    } else {
+                                      resultsArray(origIdx) =
+                                        ScalaCallsiteSelectionEvidence
+                                          .parseDocumentPayloadJson(
+                                            json = docObj.toString,
+                                            docReq = d.docReq,
+                                            verifiedMd5 = d.verifiedMd5,
+                                            verifiedSha256 = d.verifiedSha256,
+                                            compilerProduct = compilerProduct,
+                                            workspaceRoot =
+                                              Some(normWorkspaceRoot),
+                                            workspaceClassDirs =
+                                              workspaceClassDirs,
+                                            platform = platform,
+                                          )
+                                    }
+                                  }
+                                  k += 1
+                                }
+                              }
+                            }
+                        }
+                    }
+                  }
+
+                  resultsArray.toSeq
+                } finally {
+                  bridge.release()
+                }
+              }
+          }
+        }
+    }
+  }
+
+  private def invokeBridge(
+      bridge: CachedLoader,
+      method: java.lang.reflect.Method,
+      payloadJson: String,
+      timeoutMs: Long,
+      cancelToken: CancelToken,
+  ): Either[(String, String), String] = {
+    val taskFuture = getOrCreateExecutor().submit(
+      new Callable[String] {
+        override def call(): String = {
+          val prevCl = Thread.currentThread().getContextClassLoader
+          Thread.currentThread().setContextClassLoader(bridge.loader)
+          try {
+            method.invoke(null, payloadJson).asInstanceOf[String]
+          } finally {
+            Thread.currentThread().setContextClassLoader(prevCl)
+          }
+        }
+      }
+    )
+    cancelToken.onCancel().thenAccept { canceled =>
+      if (canceled == java.lang.Boolean.TRUE) {
+        taskFuture.cancel(true)
+      }
+    }
+
+    try {
+      Right(taskFuture.get(timeoutMs, TimeUnit.MILLISECONDS))
+    } catch {
+      case _: java.util.concurrent.TimeoutException =>
+        taskFuture.cancel(true)
+        Left(("TIMEOUT", "TASTY_INSPECTION_TIMEOUT"))
+      case _: java.util.concurrent.CancellationException =>
+        taskFuture.cancel(true)
+        Left(("TIMEOUT", "TASTY_INSPECTION_CANCELED"))
+      case e: java.util.concurrent.ExecutionException =>
+        val cause = Option(e.getCause).getOrElse(e)
+        scribe.warn("CodehopTastyBridge execution failed", cause)
+        Left(
+          (
+            "UNAVAILABLE",
+            s"TASTY_BRIDGE_ERROR:${cause.getClass.getSimpleName}",
+          )
+        )
+      case NonFatal(e) =>
+        taskFuture.cancel(true)
+        scribe.warn("CodehopTastyBridge invocation failed", e)
+        Left(
+          (
+            "UNAVAILABLE",
+            s"TASTY_BRIDGE_ERROR:${e.getClass.getSimpleName}",
+          )
+        )
+    }
+  }
+
   private def discoverTastyProducts(
       outputRootPath: Path,
       docAbsPath: Path,
@@ -488,30 +883,30 @@ final class Scala3TastySelectionProvider(
       val iter = stream.iterator()
       while (iter.hasNext && !productBoundExceeded && !walkBoundExceeded) {
         val p = iter.next()
-        if (
-          Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) &&
-          p.getFileName.toString.endsWith(".tasty")
-        ) {
-          walked += 1
-          if (walked > MaxWalkedTastyFiles) {
-            walkBoundExceeded = true
-          } else {
-            cachedTastySourcePath(p).foreach { recordedSource =>
-              if (
-                !productBoundExceeded &&
-                matchesSourcePath(
-                  recordedSource,
-                  normDoc,
-                  docFileName,
-                  workspaceRoot,
-                  targetBaseDir,
-                )
-              ) {
-                val rel =
-                  outputRootPath.relativize(p).toString.replace('\\', '/')
-                matched += ((rel, p))
-                if (matched.size > maxProducts) {
-                  productBoundExceeded = true
+        val fn = p.getFileName
+        if (fn != null && fn.toString.endsWith(".tasty")) {
+          cachedTastySourcePath(p).foreach { sourcePathOpt =>
+            walked += 1
+            if (walked > MaxWalkedTastyFiles) {
+              walkBoundExceeded = true
+            } else {
+              sourcePathOpt.foreach { recordedSource =>
+                if (
+                  !productBoundExceeded &&
+                  matchesSourcePath(
+                    recordedSource,
+                    normDoc,
+                    docFileName,
+                    workspaceRoot,
+                    targetBaseDir,
+                  )
+                ) {
+                  val rel =
+                    outputRootPath.relativize(p).toString.replace('\\', '/')
+                  matched += ((rel, p))
+                  if (matched.size > maxProducts) {
+                    productBoundExceeded = true
+                  }
                 }
               }
             }
@@ -530,24 +925,146 @@ final class Scala3TastySelectionProvider(
     }
   }
 
-  private def cachedTastySourcePath(path: Path): Option[String] = {
+  private def discoverTastyProductsBatch(
+      outputRootPath: Path,
+      docs: Seq[BatchDocumentInput],
+      workspaceRoot: Path,
+      targetBaseDir: Option[Path],
+      maxProducts: Int,
+  ): Either[
+    (String, String),
+    IndexedSeq[Either[(String, String), List[(String, Path)]]],
+  ] = {
+    val docCount = docs.size
+    val docByNormAbs = mutable.HashMap.empty[String, mutable.ListBuffer[Int]]
+    val docFileNames = mutable.HashSet.empty[String]
+    val matchedByDoc =
+      Array.fill(docCount)(mutable.ListBuffer.empty[(String, Path)])
+    val productBoundExceeded = new Array[Boolean](docCount)
+
+    var di = 0
+    while (di < docCount) {
+      val abs = docs(di).docAbsPath.toNIO.toAbsolutePath.normalize()
+      val normDoc = abs.toString.replace('\\', '/')
+      docByNormAbs.getOrElseUpdate(normDoc, mutable.ListBuffer.empty) += di
+      val fn = abs.getFileName
+      if (fn != null) docFileNames += fn.toString
+      di += 1
+    }
+
+    var walked = 0
+    var walkBoundExceeded = false
+    val stream = Files.walk(outputRootPath)
+    try {
+      val iter = stream.iterator()
+      while (iter.hasNext && !walkBoundExceeded) {
+        val p = iter.next()
+        val fn = p.getFileName
+        if (fn != null && fn.toString.endsWith(".tasty")) {
+          cachedTastySourcePath(p).foreach { sourcePathOpt =>
+            walked += 1
+            if (walked > MaxWalkedTastyFiles) {
+              walkBoundExceeded = true
+            } else {
+              sourcePathOpt.foreach { recordedSource =>
+                val normRec =
+                  recordedSource.replace('\\', '/').stripPrefix("./")
+                if (normRec.nonEmpty) {
+                  val slash = normRec.lastIndexOf('/')
+                  val recFileName =
+                    if (slash >= 0) normRec.substring(slash + 1) else normRec
+                  if (docFileNames.contains(recFileName)) {
+                    val matchedIndices = mutable.LinkedHashSet.empty[Int]
+                    docByNormAbs.get(normRec).foreach(matchedIndices ++= _)
+                    if (!normRec.startsWith("/")) {
+                      val wsResolved = workspaceRoot
+                        .resolve(normRec)
+                        .normalize()
+                        .toString
+                        .replace('\\', '/')
+                      docByNormAbs.get(wsResolved).foreach(matchedIndices ++= _)
+                      targetBaseDir.foreach { base =>
+                        val baseResolved = base
+                          .resolve(normRec)
+                          .normalize()
+                          .toString
+                          .replace('\\', '/')
+                        docByNormAbs
+                          .get(baseResolved)
+                          .foreach(matchedIndices ++= _)
+                      }
+                    }
+                    if (matchedIndices.nonEmpty) {
+                      val rel =
+                        outputRootPath.relativize(p).toString.replace('\\', '/')
+                      matchedIndices.foreach { docIdx =>
+                        if (!productBoundExceeded(docIdx)) {
+                          matchedByDoc(docIdx) += ((rel, p))
+                          if (matchedByDoc(docIdx).size > maxProducts) {
+                            productBoundExceeded(docIdx) = true
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (walkBoundExceeded) Left(("UNAVAILABLE", "WALK_BOUND"))
+      else {
+        Right(
+          IndexedSeq.tabulate(docCount) { idx =>
+            if (productBoundExceeded(idx)) Left(("UNAVAILABLE", "PRODUCT_BOUND"))
+            else Right(matchedByDoc(idx).toList)
+          }
+        )
+      }
+    } catch {
+      case NonFatal(e) =>
+        scribe.warn(s"Failed walking outputRoot $outputRootPath for .tasty", e)
+        Left(("UNAVAILABLE", "OUTPUT_ROOT_WALK_ERROR"))
+    } finally {
+      stream.close()
+    }
+  }
+
+  /**
+   * Look up the cached `SOURCE` path for a `.tasty` file via a single
+   * `Files.readAttributes` syscall, keyed on nanosecond `FileTime`, byte size,
+   * and filesystem `fileKey`. Returns `None` if `path` is not a regular file
+   * (or cannot be stat'd), or `Some(sourcePathOpt)` for regular files.
+   */
+  private def cachedTastySourcePath(path: Path): Option[Option[String]] = {
     val key = path.toAbsolutePath.normalize().toString
     try {
-      val mtime =
-        Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toMillis
-      val size = Files.size(path)
+      val attrs = Files.readAttributes(
+        path,
+        classOf[BasicFileAttributes],
+        LinkOption.NOFOLLOW_LINKS,
+      )
+      if (!attrs.isRegularFile) return None
+      val mtime = attrs.lastModifiedTime()
+      val size = attrs.size()
+      val fileKey = Option(attrs.fileKey())
       val existing = tastySourceCache.get(key)
       if (
         existing != null &&
-        existing.mtimeMillis == mtime &&
-        existing.sizeBytes == size
+        existing.mtime == mtime &&
+        existing.sizeBytes == size &&
+        existing.fileKey == fileKey
       ) {
-        existing.sourcePath
+        Some(existing.sourcePath)
       } else {
         val parsed = extractTastySourcePath(Files.readAllBytes(path))
         if (tastySourceCache.size() > 50000) tastySourceCache.clear()
-        tastySourceCache.put(key, TastySourceCacheEntry(mtime, size, parsed))
-        parsed
+        tastySourceCache.put(
+          key,
+          TastySourceCacheEntry(mtime, size, fileKey, parsed),
+        )
+        Some(parsed)
       }
     } catch {
       case NonFatal(_) => None
@@ -584,6 +1101,14 @@ final class Scala3TastySelectionProvider(
 }
 
 object Scala3TastySelectionProvider {
+
+  final case class BatchDocumentInput(
+      docReq: ScalaCallsiteSelectionDocumentRequest,
+      docAbsPath: AbsolutePath,
+      sourceText: String,
+      verifiedMd5: String,
+      verifiedSha256: String,
+  )
 
   def resolveJarUriOrPath(entry: String): Option[Path] =
     if (entry == null || entry.isEmpty) None

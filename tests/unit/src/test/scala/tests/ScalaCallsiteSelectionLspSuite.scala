@@ -310,4 +310,143 @@ class ScalaCallsiteSelectionLspSuite
       assertEquals(doc.results.get(7).status, "INLINE_EXPANDED")
     }
   }
+
+  testLSP("scala3-compiled-tasty-batch-rpc-mixed-ready-and-failed-docs") {
+    cleanWorkspace()
+    val first = "a/src/main/scala/pilot/First.scala"
+    val mid = "a/src/main/scala/pilot/MidBadDigest.scala"
+    val second = "a/src/main/scala/pilot/Second.scala"
+    val firstCode =
+      """package pilot
+        |object FirstLib {
+        |  def add(x: Int, y: Int): Int = x + y
+        |}
+        |object FirstUse {
+        |  val sb = new java.lang.StringBuilder()
+        |  val a = sb.append(42)
+        |  val b = FirstLib.add(1, 2)
+        |}
+        |""".stripMargin
+    val midCode =
+      """package pilot
+        |object MidBadDigest {
+        |  val v = FirstLib.add(3, 4)
+        |}
+        |""".stripMargin
+    val secondCode =
+      """package pilot
+        |class SecondBox(val s: String)
+        |object SecondUse {
+        |  val x = FirstLib.add(10, 20)
+        |  val y = new SecondBox("ok")
+        |}
+        |""".stripMargin
+
+    for {
+      _ <- initialize(
+        s"""|/metals.json
+            |{"a":{"scalaVersion":"3.3.9"}}
+            |/$first
+            |$firstCode
+            |/$mid
+            |$midCode
+            |/$second
+            |$secondCode
+            |""".stripMargin
+      )
+      _ <- server.didOpenAndFocus(second)
+      firstPath = server.toPath(first)
+      midPath = server.toPath(mid)
+      secondPath = server.toPath(second)
+      firstBytes = Files.readAllBytes(firstPath.toNIO)
+      secondBytes = Files.readAllBytes(secondPath.toNIO)
+      firstMd5 = ScalaCallsiteSelectionEvidence.md5Hex(firstBytes)
+      firstSha256 = ScalaCallsiteSelectionEvidence.sha256Prefixed(firstBytes)
+      secondMd5 = ScalaCallsiteSelectionEvidence.md5Hex(secondBytes)
+      secondSha256 = ScalaCallsiteSelectionEvidence.sha256Prefixed(secondBytes)
+      targetId = server.server.buildTargets
+        .inverseSources(firstPath)
+        .get
+        .getUri
+      firstPositions = List(
+        posOfToken(firstCode, "sb.append(42)", "append"),
+        posOfToken(firstCode, "FirstLib.add(1, 2)", "add"),
+      )
+      midPositions = List(
+        posOfToken(midCode, "FirstLib.add(3, 4)", "add")
+      )
+      secondPositions = List(
+        posOfToken(secondCode, "FirstLib.add(10, 20)", "add"),
+        posOfToken(secondCode, "new SecondBox(\"ok\")", "SecondBox"),
+      )
+      result <- server.fullServer
+        .scalaCallsiteSelectionEvidence(
+          ScalaCallsiteSelectionParams(
+            format = ScalaCallsiteSelectionEvidence.FormatVersion,
+            buildTargetId = targetId,
+            documents = List(
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = firstPath.toURI.toString,
+                md5 = firstMd5,
+                sourceSha256 = firstSha256,
+                positions = firstPositions.asJava,
+              ),
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = midPath.toURI.toString,
+                md5 = "0" * 32,
+                sourceSha256 = "sha256:" + ("0" * 64),
+                positions = midPositions.asJava,
+              ),
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = secondPath.toURI.toString,
+                md5 = secondMd5,
+                sourceSha256 = secondSha256,
+                positions = secondPositions.asJava,
+              ),
+            ).asJava,
+            limits = ScalaCallsiteSelectionLimits(2048, 64, 30000),
+          )
+        )
+        .asScala
+    } yield {
+      assertEquals(result.status, "AVAILABLE", clues(result.reason))
+      assertEquals(result.producerKind, "COMPILED_TYPED_TREE")
+      assertEquals(result.documents.size(), 3)
+
+      // Exact original request order preserved: [Ready, Failed, Ready]
+      val d0 = result.documents.get(0)
+      assertEquals(d0.uri, firstPath.toURI.toString)
+      assertEquals(d0.status, "AVAILABLE", clues(d0.reason))
+      assertEquals(d0.results.size(), 2)
+      assertEquals(
+        d0.results.get(0).selectedCallable.erasedJvmDescriptor,
+        "(I)Ljava/lang/StringBuilder;",
+      )
+      assertEquals(
+        d0.results.get(1).selectedCallable.binaryOwner,
+        "pilot/FirstLib$",
+      )
+      assertEquals(d0.results.get(1).selectedCallable.erasedJvmDescriptor, "(II)I")
+
+      val d1 = result.documents.get(1)
+      assertEquals(d1.uri, midPath.toURI.toString)
+      assertEquals(d1.status, "UNAVAILABLE")
+      assertEquals(d1.reason, "SOURCE_DIGEST_MISMATCH")
+
+      val d2 = result.documents.get(2)
+      assertEquals(d2.uri, secondPath.toURI.toString)
+      assertEquals(d2.status, "AVAILABLE", clues(d2.reason))
+      assertEquals(d2.results.size(), 2)
+      assertEquals(
+        d2.results.get(0).selectedCallable.binaryOwner,
+        "pilot/FirstLib$",
+      )
+      assertEquals(d2.results.get(0).selectedCallable.erasedJvmDescriptor, "(II)I")
+      assertEquals(d2.results.get(1).selectedCallable.isConstructor, true)
+      assertEquals(
+        d2.results.get(1).selectedCallable.binaryOwner,
+        "pilot/SecondBox",
+      )
+    }
+  }
 }
