@@ -380,6 +380,7 @@ class CompilerConfiguration(
       overrideSourcePathMode: SourcePathMode,
       additionalClasspath: Seq[Path] = Nil,
       additionalOptions: Seq[String] = Nil,
+      stripFatalWarnings: Boolean = false,
   ) extends LazyCompiler {
 
     def buildTargetId: BuildTargetIdentifier = scalaTarget.id
@@ -389,7 +390,13 @@ class CompilerConfiguration(
         srcFiles: Supplier[ju.List[Path]] = () => Nil.asJava,
     ): PresentationCompiler = {
       val name = scalaTarget.scalac.getTarget().getUri
-      val options = enrichWithReleaseOption(scalaTarget) ++ additionalOptions
+      val rawOptions = enrichWithReleaseOption(scalaTarget) ++ additionalOptions
+      val options =
+        if (stripFatalWarnings)
+          rawOptions.filterNot(opt =>
+            opt == "-Xfatal-warnings" || opt == "-Werror"
+          )
+        else rawOptions
       // Best Effort option `-Ybest-effort` is useless for PC,
       // and it may unnecesarily dump semanticdb and tasty files
       val bestEffortOpt = "-Ybest-effort"

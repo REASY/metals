@@ -94,6 +94,14 @@ final class ScalaCallsiteSelectionProvider(
     def isHandled(t: Tree): Boolean =
       handled.containsKey(t)
 
+    def markInsertedApplyQualifier(q: Tree): Unit = {
+      insertedApplyQualifiers.put(q, java.lang.Boolean.TRUE)
+      q match {
+        case TypeApply(fun, _) => markInsertedApplyQualifier(fun)
+        case _ => ()
+      }
+    }
+
     object collect extends Traverser {
       override def traverse(tree: Tree): Unit = {
         params.checkCanceled()
@@ -168,30 +176,34 @@ final class ScalaCallsiteSelectionProvider(
                   if (isApplyName && sameSpanAsQual) None
                   else explicitSelectNameSpan(sel)
                 val insertedApply = isApplyName && explicitNameSpan.isEmpty
-                val tokSpan =
-                  if (insertedApply) qualifierTokenSpan(qual)
-                  else explicitNameSpan.orElse(spanOf(sel.pos))
-                val exprSpan = visibleExprSpan(app, sel)
-                if (insertedApply) {
-                  insertedApplyQualifiers.put(qual, java.lang.Boolean.TRUE)
-                }
-                (tokSpan, exprSpan) match {
-                  case (Some((ts, te)), Some((es, ee))) =>
-                    if (sym.isMacro) {
-                      macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
-                    } else {
-                      candidates += new CallCandidate(
-                        ts,
-                        te,
-                        es,
-                        ee,
-                        ts,
-                        sym,
-                        qualOpt = Some(qual),
-                        insertedApply = insertedApply
-                      )
-                    }
-                  case _ => ()
+                val qualIsOrdinaryDef =
+                  insertedApply && isOrdinaryMethodDef(unwrapQualSymbol(qual))
+                if (!isSyntheticDefaultArgGetter(sym, sel) && !qualIsOrdinaryDef) {
+                  val tokSpan =
+                    if (insertedApply) qualifierTokenSpan(qual)
+                    else explicitNameSpan.orElse(spanOf(sel.pos))
+                  val exprSpan = visibleExprSpan(app, sel)
+                  if (insertedApply) {
+                    markInsertedApplyQualifier(qual)
+                  }
+                  (tokSpan, exprSpan) match {
+                    case (Some((ts, te)), Some((es, ee))) =>
+                      if (sym.isMacro) {
+                        macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
+                      } else {
+                        candidates += new CallCandidate(
+                          ts,
+                          te,
+                          es,
+                          ee,
+                          ts,
+                          sym,
+                          qualOpt = Some(qual),
+                          insertedApply = insertedApply
+                        )
+                      }
+                    case _ => ()
+                  }
                 }
                 traverse(qual)
                 argLists.foreach(_.foreach(traverse))
@@ -201,25 +213,27 @@ final class ScalaCallsiteSelectionProvider(
                     (id.symbol.isMethod || id.symbol.isConstructor) =>
                 markHandled(id)
                 val sym = id.symbol
-                val tokSpan = spanOf(id.pos)
-                val exprSpan = visibleExprSpan(app, id)
-                (tokSpan, exprSpan) match {
-                  case (Some((ts, te)), Some((es, ee))) =>
-                    if (sym.isMacro) {
-                      macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
-                    } else {
-                      candidates += new CallCandidate(
-                        ts,
-                        te,
-                        es,
-                        ee,
-                        ts,
-                        sym,
-                        qualOpt = None,
-                        insertedApply = false
-                      )
-                    }
-                  case _ => ()
+                if (!isSyntheticDefaultArgGetter(sym, id)) {
+                  val tokSpan = spanOf(id.pos)
+                  val exprSpan = visibleExprSpan(app, id)
+                  (tokSpan, exprSpan) match {
+                    case (Some((ts, te)), Some((es, ee))) =>
+                      if (sym.isMacro) {
+                        macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
+                      } else {
+                        candidates += new CallCandidate(
+                          ts,
+                          te,
+                          es,
+                          ee,
+                          ts,
+                          sym,
+                          qualOpt = None,
+                          insertedApply = false
+                        )
+                      }
+                    case _ => ()
+                  }
                 }
                 argLists.foreach(_.foreach(traverse))
 
@@ -227,59 +241,66 @@ final class ScalaCallsiteSelectionProvider(
                 super.traverse(tree)
             }
 
-          case ta @ TypeApply(fun, _) =>
+          case ta @ TypeApply(fun, _)
+              if !insertedApplyQualifiers.containsKey(ta) =>
             fun match {
               case sel @ Select(qual, _)
-                  if sel.symbol != null && sel.symbol != NoSymbol &&
+                  if !insertedApplyQualifiers.containsKey(sel) &&
+                    sel.symbol != null && sel.symbol != NoSymbol &&
                     (sel.symbol.isMethod || sel.symbol.isConstructor) =>
                 markHandled(sel)
                 val sym = sel.symbol
-                val tokSpan = explicitSelectNameSpan(sel).orElse(spanOf(sel.pos))
-                val exprSpan = spanOf(ta.pos).orElse(spanOf(sel.pos))
-                (tokSpan, exprSpan) match {
-                  case (Some((ts, te)), Some((es, ee))) =>
-                    if (sym.isMacro) {
-                      macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
-                    } else {
-                      candidates += new CallCandidate(
-                        ts,
-                        te,
-                        es,
-                        ee,
-                        ts,
-                        sym,
-                        qualOpt = Some(qual),
-                        insertedApply = false
-                      )
-                    }
-                  case _ => ()
+                if (!isSyntheticDefaultArgGetter(sym, sel)) {
+                  val tokSpan = explicitSelectNameSpan(sel).orElse(spanOf(sel.pos))
+                  val exprSpan = spanOf(ta.pos).orElse(spanOf(sel.pos))
+                  (tokSpan, exprSpan) match {
+                    case (Some((ts, te)), Some((es, ee))) =>
+                      if (sym.isMacro) {
+                        macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
+                      } else {
+                        candidates += new CallCandidate(
+                          ts,
+                          te,
+                          es,
+                          ee,
+                          ts,
+                          sym,
+                          qualOpt = Some(qual),
+                          insertedApply = false
+                        )
+                      }
+                    case _ => ()
+                  }
                 }
                 traverse(qual)
 
               case id @ Ident(_)
-                  if id.symbol != null && id.symbol != NoSymbol &&
+                  if !insertedApplyQualifiers.containsKey(id) &&
+                    id.symbol != null && id.symbol != NoSymbol &&
                     (id.symbol.isMethod || id.symbol.isConstructor) =>
                 markHandled(id)
                 val sym = id.symbol
-                val tokSpan = spanOf(id.pos)
-                val exprSpan = spanOf(ta.pos).orElse(tokSpan)
-                (tokSpan, exprSpan) match {
-                  case (Some((ts, te)), Some((es, ee))) =>
-                    if (sym.isMacro) {
-                      macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
-                    } else {
-                      candidates += new CallCandidate(
-                        ts,
-                        te,
-                        es,
-                        ee,
-                        ts,
-                        sym,
-                        qualOpt = None,
-                        insertedApply = false
-                      )
-                    }
-                  case _ => ()
+                if (!isSyntheticDefaultArgGetter(sym, id)) {
+                  val tokSpan = spanOf(id.pos)
+                  val exprSpan = spanOf(ta.pos).orElse(tokSpan)
+                  (tokSpan, exprSpan) match {
+                    case (Some((ts, te)), Some((es, ee))) =>
+                      if (sym.isMacro) {
+                        macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
+                      } else {
+                        candidates += new CallCandidate(
+                          ts,
+                          te,
+                          es,
+                          ee,
+                          ts,
+                          sym,
+                          qualOpt = None,
+                          insertedApply = false
+                        )
+                      }
+                    case _ => ()
+                  }
                 }
 
               case _ =>
@@ -291,25 +312,27 @@ final class ScalaCallsiteSelectionProvider(
                 sel.symbol != null && sel.symbol != NoSymbol &&
                 sel.symbol.isMethod && !sel.symbol.isConstructor =>
             val sym = sel.symbol
-            val tokSpan = explicitSelectNameSpan(sel)
-            val exprSpan = spanOf(sel.pos)
-            (tokSpan, exprSpan) match {
-              case (Some((ts, te)), Some((es, ee))) =>
-                if (sym.isMacro) {
-                  macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
-                } else {
-                  candidates += new CallCandidate(
-                    ts,
-                    te,
-                    es,
-                    ee,
-                    ts,
-                    sym,
-                    qualOpt = Some(qual),
-                    insertedApply = false
-                  )
-                }
-              case _ => ()
+            if (!isSyntheticDefaultArgGetter(sym, sel)) {
+              val tokSpan = explicitSelectNameSpan(sel)
+              val exprSpan = spanOf(sel.pos)
+              (tokSpan, exprSpan) match {
+                case (Some((ts, te)), Some((es, ee))) =>
+                  if (sym.isMacro) {
+                    macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
+                  } else {
+                    candidates += new CallCandidate(
+                      ts,
+                      te,
+                      es,
+                      ee,
+                      ts,
+                      sym,
+                      qualOpt = Some(qual),
+                      insertedApply = false
+                    )
+                  }
+                case _ => ()
+              }
             }
             traverse(qual)
 
@@ -318,20 +341,22 @@ final class ScalaCallsiteSelectionProvider(
                 id.symbol != null && id.symbol != NoSymbol &&
                 id.symbol.isMethod && !id.symbol.isConstructor =>
             val sym = id.symbol
-            spanOf(id.pos).foreach { case (ts, te) =>
-              if (sym.isMacro) {
-                macros += new MacroSpan(ts, te, ts, te, "SCALA2_MACRO_CALL")
-              } else {
-                candidates += new CallCandidate(
-                  ts,
-                  te,
-                  ts,
-                  te,
-                  ts,
-                  sym,
-                  qualOpt = None,
-                  insertedApply = false
-                )
+            if (!isSyntheticDefaultArgGetter(sym, id)) {
+              spanOf(id.pos).foreach { case (ts, te) =>
+                if (sym.isMacro) {
+                  macros += new MacroSpan(ts, te, ts, te, "SCALA2_MACRO_CALL")
+                } else {
+                  candidates += new CallCandidate(
+                    ts,
+                    te,
+                    ts,
+                    te,
+                    ts,
+                    sym,
+                    qualOpt = None,
+                    insertedApply = false
+                  )
+                }
               }
             }
 
@@ -993,6 +1018,36 @@ final class ScalaCallsiteSelectionProvider(
       } catch {
         case _: Throwable => ""
       }
+
+  private def isSyntheticDefaultArgGetter(sym: Symbol, tree: Tree): Boolean = {
+    if (sym == null || sym == NoSymbol || !sym.isDefaultGetter) return false
+    val tokSpan = tree match {
+      case sel: Select => explicitSelectNameSpan(sel).orElse(spanOf(sel.pos))
+      case _ => spanOf(tree.pos)
+    }
+    val explicitInSource = tokSpan.exists { case (s, e) =>
+      val slice = code.substring(s, e)
+      val decoded = sym.name.decodedName.toString
+      val encoded = sym.name.encodedName.toString
+      slice.contains(decoded) || slice.contains(encoded)
+    }
+    !explicitInSource
+  }
+
+  private def unwrapQualSymbol(q: Tree): Symbol =
+    q match {
+      case TypeApply(fun, _) => unwrapQualSymbol(fun)
+      case _ => q.symbol
+    }
+
+  private def isOrdinaryMethodDef(s: Symbol): Boolean =
+    s != null && s != NoSymbol &&
+      s.isMethod &&
+      !s.isAccessor &&
+      !s.isCaseAccessor &&
+      !s.isParamAccessor &&
+      !s.isModule &&
+      !s.isStable
 
   private def spanOf(pos: Position): Option[(Int, Int)] =
     if (

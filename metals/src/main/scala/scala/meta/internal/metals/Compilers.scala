@@ -3255,8 +3255,27 @@ class Compilers(
                         )
 
                       val dedicatedLazyOpt =
-                        withKeyAndDefault(targetId) { case (_, getCompiler) =>
-                          Some(getCompiler())
+                        mtagsResolver.resolve(scalaVersion) match {
+                          case Some(mtags) =>
+                            Some(
+                              workDoneProgress.trackBlocking(
+                                s"${config.icons().sync}Loading presentation compiler"
+                              ) {
+                                ScalaLazyCompiler(
+                                  scalaTarget,
+                                  mtags,
+                                  search,
+                                  completionItemPriority(),
+                                  serverConfig.compilers.sourcePathMode,
+                                  stripFatalWarnings = true,
+                                )
+                              }
+                            )
+                          case None =>
+                            scribe.warn(
+                              s"unsupported Scala ${scalaTarget.scalaVersion}"
+                            )
+                            None
                         }
 
                       dedicatedLazyOpt match {
