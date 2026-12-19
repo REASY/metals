@@ -449,4 +449,224 @@ class ScalaCallsiteSelectionLspSuite
       )
     }
   }
+
+  testLSP("scala2-default-args-and-ordinary-def-synthetic-apply") {
+    cleanWorkspace()
+    val use = "a/src/main/scala/pilot/Scala2A2.scala"
+    val useCode =
+      """package pilot
+        |final class BoxFactory[A] {
+        |  def apply(x: A): List[A] = List(x)
+        |}
+        |final class Box(val x: Int)
+        |object Box {
+        |  def apply(x: Int): Box = new Box(x)
+        |}
+        |object Helper {
+        |  def greet(x: Int, y: Int = 1): Int = x + y
+        |  def greetGen[A](x: A, label: String = "ok"): A = x
+        |  def make[A]: BoxFactory[A] = new BoxFactory[A]
+        |  def plainMake: BoxFactory[Int] = new BoxFactory[Int]
+        |}
+        |object Scala2A2 {
+        |  def greet(x: Int, y: Int = 1): Int = x + y
+        |  def make[A]: BoxFactory[A] = new BoxFactory[A]
+        |  val fn: Int => Int = (x: Int) => x + 1
+        |  def runFn(f: Int => Int): Int = f(1)
+        |  val d1 = greet(42)
+        |  val d2 = Helper.greet(42)
+        |  val d3 = Helper.greetGen(42)
+        |  val m1 = make[Int](1)
+        |  val m2 = Helper.make[Int](1)
+        |  val m3 = Helper.plainMake(1)
+        |  val p1 = List(1, 2)
+        |  val p2 = Vector()
+        |  val p3 = Box(1)
+        |  val p4 = fn(1)
+        |}
+        |""".stripMargin
+
+    for {
+      _ <- initialize(
+        s"""|/metals.json
+            |{"a":{"scalaVersion":"2.13.18"}}
+            |/$use
+            |$useCode
+            |""".stripMargin
+      )
+      _ <- server.didOpenAndFocus(use)
+      usePath = server.toPath(use)
+      bytes = Files.readAllBytes(usePath.toNIO)
+      md5 = ScalaCallsiteSelectionEvidence.md5Hex(bytes)
+      sha256 = ScalaCallsiteSelectionEvidence.sha256Prefixed(bytes)
+      targetId = server.server.buildTargets
+        .inverseSources(usePath)
+        .get
+        .getUri
+      positions = List(
+        posOfToken(useCode, "val d1 = greet(42)", "greet"),
+        posOfToken(useCode, "val d2 = Helper.greet(42)", "greet"),
+        posOfToken(useCode, "val d3 = Helper.greetGen(42)", "greetGen"),
+        posOfToken(useCode, "val m1 = make[Int](1)", "make"),
+        posOfToken(useCode, "val m2 = Helper.make[Int](1)", "make"),
+        posOfToken(useCode, "val m3 = Helper.plainMake(1)", "plainMake"),
+        posOfToken(useCode, "val p1 = List(1, 2)", "List"),
+        posOfToken(useCode, "val p2 = Vector()", "Vector"),
+        posOfToken(useCode, "val p3 = Box(1)", "Box"),
+        posOfToken(useCode, "val p4 = fn(1)", "fn"),
+        posOfToken(useCode, "def runFn(f: Int => Int): Int = f(1)", "f(1)"),
+      )
+      result <- server.fullServer
+        .scalaCallsiteSelectionEvidence(
+          ScalaCallsiteSelectionParams(
+            format = ScalaCallsiteSelectionEvidence.FormatVersion,
+            buildTargetId = targetId,
+            documents = ju.Collections.singletonList(
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = usePath.toURI.toString,
+                md5 = md5,
+                sourceSha256 = sha256,
+                positions = positions.asJava,
+              )
+            ),
+            limits = ScalaCallsiteSelectionLimits(2048, 64, 30000),
+          )
+        )
+        .asScala
+    } yield {
+      assertEquals(result.status, "AVAILABLE", clues(result.reason))
+      val doc = result.documents.get(0)
+      assertEquals(doc.status, "AVAILABLE", clues(doc.reason))
+      assertEquals(doc.results.size(), positions.size)
+
+      // Default-argument calls resolve cleanly (not MULTIPLE_SELECTED_CALLABLES)
+      assertEquals(doc.results.get(0).status, "AVAILABLE", clues(doc.results.get(0)))
+      assertEquals(doc.results.get(0).selectedCallable.memberName, "greet")
+      assertEquals(doc.results.get(1).status, "AVAILABLE", clues(doc.results.get(1)))
+      assertEquals(doc.results.get(1).selectedCallable.memberName, "greet")
+      assertEquals(doc.results.get(2).status, "AVAILABLE", clues(doc.results.get(2)))
+      assertEquals(doc.results.get(2).selectedCallable.memberName, "greetGen")
+
+      // Ordinary def returning a callable resolves to the def (not AMBIGUOUS)
+      assertEquals(doc.results.get(3).status, "AVAILABLE", clues(doc.results.get(3)))
+      assertEquals(doc.results.get(3).selectedCallable.memberName, "make")
+      assertEquals(doc.results.get(4).status, "AVAILABLE", clues(doc.results.get(4)))
+      assertEquals(doc.results.get(4).selectedCallable.memberName, "make")
+      assertEquals(doc.results.get(5).status, "AVAILABLE", clues(doc.results.get(5)))
+      assertEquals(doc.results.get(5).selectedCallable.memberName, "plainMake")
+
+      // Positive controls: package-object val aliases, companion objects, and val/param functions still resolve to apply
+      assertEquals(doc.results.get(6).status, "AVAILABLE", clues(doc.results.get(6)))
+      assertEquals(doc.results.get(6).selectedCallable.memberName, "apply")
+      assertEquals(doc.results.get(6).selectedCallable.isSyntheticApply, true)
+      assertEquals(doc.results.get(7).status, "AVAILABLE", clues(doc.results.get(7)))
+      assertEquals(doc.results.get(7).selectedCallable.memberName, "apply")
+      assertEquals(doc.results.get(7).selectedCallable.isSyntheticApply, true)
+      assertEquals(doc.results.get(8).status, "AVAILABLE", clues(doc.results.get(8)))
+      assertEquals(doc.results.get(8).selectedCallable.memberName, "apply")
+      assertEquals(doc.results.get(8).selectedCallable.isSyntheticApply, true)
+      assertEquals(doc.results.get(8).selectedCallable.binaryOwner, "pilot/Box$")
+      assertEquals(doc.results.get(9).status, "AVAILABLE", clues(doc.results.get(9)))
+      assertEquals(doc.results.get(9).selectedCallable.memberName, "apply")
+      assertEquals(doc.results.get(9).selectedCallable.isSyntheticApply, true)
+      assertEquals(doc.results.get(9).selectedCallable.binaryOwner, "scala/Function1")
+      assertEquals(doc.results.get(10).status, "AVAILABLE", clues(doc.results.get(10)))
+      assertEquals(doc.results.get(10).selectedCallable.memberName, "apply")
+      assertEquals(doc.results.get(10).selectedCallable.isSyntheticApply, true)
+      assertEquals(doc.results.get(10).selectedCallable.binaryOwner, "scala/Function1")
+    }
+  }
+
+  testLSP("scala2-strip-fatal-warnings-preserves-real-errors") {
+    cleanWorkspace()
+    val warnFile = "a/src/main/scala/pilot/WarnOnly.scala"
+    val errFile = "a/src/main/scala/pilot/RealError.scala"
+    val warnCode =
+      """package pilot
+        |import scala.util.Try
+        |object WarnOnly {
+        |  @deprecated("old", "1.0")
+        |  def legacy(x: Int): Int = x
+        |  def inc(x: Int): Int = x + 1
+        |  val a = legacy(1)
+        |  val b = inc(2)
+        |}
+        |""".stripMargin
+    val errCode =
+      """package pilot
+        |object RealError {
+        |  def inc(x: Int): Int = x + 1
+        |  val bad: Int = "not-an-int"
+        |  val ok = inc(2)
+        |}
+        |""".stripMargin
+
+    for {
+      _ <- initialize(
+        s"""|/metals.json
+            |{
+            |  "a": {
+            |    "scalaVersion": "2.13.18",
+            |    "scalacOptions": ["-Wunused:imports", "-deprecation", "-Xfatal-warnings", "-Werror"]
+            |  }
+            |}
+            |/$warnFile
+            |$warnCode
+            |/$errFile
+            |$errCode
+            |""".stripMargin
+      )
+      _ <- server.didOpenAndFocus(warnFile)
+      warnPath = server.toPath(warnFile)
+      errPath = server.toPath(errFile)
+      warnBytes = Files.readAllBytes(warnPath.toNIO)
+      errBytes = Files.readAllBytes(errPath.toNIO)
+      targetId = server.server.buildTargets
+        .inverseSources(warnPath)
+        .get
+        .getUri
+      result <- server.fullServer
+        .scalaCallsiteSelectionEvidence(
+          ScalaCallsiteSelectionParams(
+            format = ScalaCallsiteSelectionEvidence.FormatVersion,
+            buildTargetId = targetId,
+            documents = List(
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = warnPath.toURI.toString,
+                md5 = ScalaCallsiteSelectionEvidence.md5Hex(warnBytes),
+                sourceSha256 =
+                  ScalaCallsiteSelectionEvidence.sha256Prefixed(warnBytes),
+                positions = List(
+                  posOfToken(warnCode, "val b = inc(2)", "inc")
+                ).asJava,
+              ),
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = errPath.toURI.toString,
+                md5 = ScalaCallsiteSelectionEvidence.md5Hex(errBytes),
+                sourceSha256 =
+                  ScalaCallsiteSelectionEvidence.sha256Prefixed(errBytes),
+                positions = List(
+                  posOfToken(errCode, "val ok = inc(2)", "inc")
+                ).asJava,
+              ),
+            ).asJava,
+            limits = ScalaCallsiteSelectionLimits(2048, 64, 30000),
+          )
+        )
+        .asScala
+    } yield {
+      assertEquals(result.status, "AVAILABLE", clues(result.reason))
+      assertEquals(result.documents.size(), 2)
+
+      val warnDoc = result.documents.get(0)
+      assertEquals(warnDoc.status, "AVAILABLE", clues(warnDoc.reason))
+      assertEquals(warnDoc.results.size(), 1)
+      assertEquals(warnDoc.results.get(0).status, "AVAILABLE")
+      assertEquals(warnDoc.results.get(0).selectedCallable.memberName, "inc")
+
+      val errDoc = result.documents.get(1)
+      assertEquals(errDoc.status, "DOCUMENT_DIAGNOSTICS", clues(errDoc.reason))
+      assertEquals(errDoc.reason, "COMPILER_ERROR")
+    }
+  }
 }
