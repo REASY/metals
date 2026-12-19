@@ -639,12 +639,45 @@ final class ScalaCallsiteSelectionProvider(
       af: AbstractFile
   ): (String, Option[String], Option[String], Option[String]) = {
     val rawPath = af.path.replace('\\', '/')
+    val configuredRelease =
+      try Option(compiler.settings.release.value).map(_.trim).filter(_.nonEmpty)
+      catch { case _: Throwable => None }
 
     // Check JDK jrt / /modules/<mod>/<entry>
     extractJdkModuleEntry(rawPath) match {
       case Some((mod, entry)) =>
         return ("BOOTCLASSPATH_OR_JDK", None, Some(entry), Some(mod))
       case None => ()
+    }
+
+    // Check NIO Path URI for JDK jrt: or lib/ct.sym (!/<releaseCodes>/<jdkModule>/<entry>.sig)
+    // produced by `-release N` compilation (e.g. sbt-typelevel `-release 8`).
+    extractNioUri(af).foreach { uri =>
+      extractJdkModuleEntry(uri) match {
+        case Some((mod, entry)) =>
+          return ("BOOTCLASSPATH_OR_JDK", None, Some(entry), Some(mod))
+        case None => ()
+      }
+      extractCtSymUriModuleEntry(uri, configuredRelease) match {
+        case Some((mod, entry)) =>
+          return ("BOOTCLASSPATH_OR_JDK", None, Some(entry), Some(mod))
+        case None => ()
+      }
+    }
+
+    // Scala 2.12 PlainNioFile keeps `nioPath` private; when `-release N` is active and
+    // `af.file == null` (virtual NIO filesystem such as ct.sym), validate the exact
+    // `/<releaseCodes>/<jdkModule>/<entry>.sig` entry against the configured release.
+    if (
+      configuredRelease.nonEmpty &&
+      af.isInstanceOf[scala.reflect.io.PlainNioFile] &&
+      (try af.file == null catch { case _: Throwable => true })
+    ) {
+      extractCtSymPathModuleEntry(rawPath, configuredRelease) match {
+        case Some((mod, entry)) =>
+          return ("BOOTCLASSPATH_OR_JDK", None, Some(entry), Some(mod))
+        case None => ()
+      }
     }
 
     // Check underlyingSource (e.g. ZipArchive JAR)
@@ -698,6 +731,69 @@ final class ScalaCallsiteSelectionProvider(
     }
   }
 
+  private def extractNioUri(af: AbstractFile): Option[String] = {
+    try {
+      val m = af.getClass.getMethod("nioPath")
+      Option(m.invoke(af)).collect { case p: java.nio.file.Path => p.toUri.toString }
+    } catch {
+      case _: Throwable => None
+    }
+  }
+
+  private def ctSymReleaseCode(release: String): Option[Char] = {
+    try {
+      val n = release.trim.toInt
+      if (n >= 7 && n <= 35) Some(Character.toUpperCase(Character.forDigit(n, 36)))
+      else None
+    } catch {
+      case _: NumberFormatException => None
+    }
+  }
+
+  private def extractCtSymUriModuleEntry(
+      uri: String,
+      expectedRelease: Option[String]
+  ): Option[(String, String)] = {
+    val bangIdx = uri.indexOf("!/")
+    if (!uri.startsWith("jar:file:") || bangIdx <= 0) return None
+    val container = uri.substring(0, bangIdx).replace('\\', '/')
+    if (!container.endsWith("/lib/ct.sym")) return None
+    val entryPath = uri.substring(bangIdx + 1)
+    extractCtSymPathModuleEntry(entryPath, expectedRelease)
+  }
+
+  private def extractCtSymPathModuleEntry(
+      path: String,
+      expectedRelease: Option[String]
+  ): Option[(String, String)] = {
+    val normalized = path.replace('\\', '/').stripPrefix("/")
+    if (!normalized.endsWith(".sig") || normalized.contains("..")) return None
+    val firstSlash = normalized.indexOf('/')
+    if (firstSlash <= 0) return None
+    val releaseCodes = normalized.substring(0, firstSlash)
+    if (
+      releaseCodes.isEmpty ||
+      !releaseCodes.forall(ch => (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'))
+    ) return None
+    expectedRelease.foreach { rel =>
+      ctSymReleaseCode(rel) match {
+        case Some(code) if releaseCodes.indexOf(code) >= 0 => ()
+        case _ => return None
+      }
+    }
+    val afterRelease = normalized.substring(firstSlash + 1)
+    val secondSlash = afterRelease.indexOf('/')
+    if (secondSlash <= 0 || secondSlash + 1 >= afterRelease.length) return None
+    val jdkModule = afterRelease.substring(0, secondSlash)
+    if (
+      !jdkModule.contains('.') ||
+      !jdkModule.forall(ch => ch.isLetterOrDigit || ch == '.' || ch == '_')
+    ) return None
+    val sigEntry = afterRelease.substring(secondSlash + 1)
+    if (sigEntry.length <= 4) return None
+    Some((jdkModule, sigEntry.stripSuffix(".sig") + ".class"))
+  }
+
   private def extractJdkModuleEntry(path: String): Option[(String, String)] = {
     val normalized =
       if (path.startsWith("jrt:/modules/")) path.stripPrefix("jrt:/modules/")
@@ -734,15 +830,16 @@ final class ScalaCallsiteSelectionProvider(
 
   private def extractConcreteReceiverSymbol(
       tpe: Type,
-      targetOwner: Symbol
+      targetOwner: Symbol,
+      visited: Set[Symbol] = Set.empty
   ): Symbol = {
     val norm = tpe.widen.dealias
     norm match {
       case ExistentialType(_, underlying) =>
-        extractConcreteReceiverSymbol(underlying, targetOwner)
+        extractConcreteReceiverSymbol(underlying, targetOwner, visited)
       case RefinedType(parents, _) =>
         val parentSyms = parents.flatMap { p =>
-          val sym = extractConcreteReceiverSymbol(p, targetOwner)
+          val sym = extractConcreteReceiverSymbol(p, targetOwner, visited)
           if (sym != null && sym != NoSymbol && !sym.isRefinementClass) Some(sym)
           else None
         }
@@ -753,7 +850,18 @@ final class ScalaCallsiteSelectionProvider(
           .getOrElse(NoSymbol)
       case _ =>
         val sym = norm.typeSymbol
-        if (sym != null && sym.isRefinementClass) NoSymbol else sym
+        if (sym == null || sym == NoSymbol || sym.isRefinementClass) NoSymbol
+        else if (sym.isAbstractType || sym.isTypeParameter || sym.isTypeSkolem) {
+          if (visited.contains(sym)) NoSymbol
+          else {
+            val hi =
+              try norm.bounds.hi
+              catch { case _: Throwable => NoType }
+            if (hi != null && hi != NoType && !hi.isError && hi != norm)
+              extractConcreteReceiverSymbol(hi, targetOwner, visited + sym)
+            else NoSymbol
+          }
+        } else sym
     }
   }
 
