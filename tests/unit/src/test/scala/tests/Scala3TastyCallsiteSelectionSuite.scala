@@ -20,6 +20,10 @@ import scala.meta.internal.metals.ScalaCallsiteSelectionDocumentRequest
 import scala.meta.internal.metals.ScalaCallsiteSelectionEvidence
 import scala.meta.io.AbsolutePath
 
+import com.google.gson.Gson
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import coursierapi.Dependency
 import coursierapi.Fetch
 import org.eclipse.lsp4j as l
@@ -597,6 +601,848 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
     }
   }
 
+  /**
+   * Corrupt the `ASTs` section payload of a valid `.tasty` file in-place while
+   * keeping the header, name table, and `Positions` section intact so
+   * `extractTastySourcePath` still matches the file while `ReadTasty` fails.
+   */
+  private def corruptTastyAstsSection(bytes: Array[Byte]): Array[Byte] = {
+    val copy = bytes.clone()
+    var idx = 4
+    def readNat(): Int = {
+      var r = 0
+      var b = 0
+      while ({
+        b = copy(idx) & 0xff
+        idx += 1
+        r = (r << 7) | (b & 0x7f)
+        (b & 0x80) == 0
+      }) ()
+      r
+    }
+    readNat(); readNat(); readNat()
+    val toolingLen = readNat()
+    idx += toolingLen + 16
+    val nameTableLen = readNat()
+    val nameTableEnd = idx + nameTableLen
+    val utf8Names = scala.collection.mutable.ArrayBuffer.empty[Option[String]]
+    while (idx < nameTableEnd) {
+      val tag = copy(idx) & 0xff
+      idx += 1
+      val entryLen = readNat()
+      if (tag == 1) {
+        utf8Names += Some(
+          new String(copy, idx, entryLen, StandardCharsets.UTF_8)
+        )
+      } else {
+        utf8Names += None
+      }
+      idx += entryLen
+    }
+    var corrupted = false
+    while (idx < copy.length && !corrupted) {
+      val secNameRef = readNat()
+      val secLen = readNat()
+      val secStart = idx
+      if (
+        secNameRef >= 0 && secNameRef < utf8Names.length &&
+        utf8Names(secNameRef).contains("ASTs")
+      ) {
+        var i = 0
+        while (i < secLen) {
+          copy(secStart + i) = 0xff.toByte
+          i += 1
+        }
+        corrupted = true
+      }
+      idx = secStart + secLen
+    }
+    assert(corrupted, "Failed to locate ASTs section in .tasty binary")
+    copy
+  }
+
+  private def invokeBridgeInspectBatchDirect(
+      compilerJars: Seq[Path],
+      batchJson: String,
+  ): String = {
+    val stream =
+      classOf[Scala3TastySelectionProvider].getResourceAsStream(
+        "/scala3-tasty-bridge.jar"
+      )
+    assert(stream != null, "/scala3-tasty-bridge.jar resource missing")
+    val bridgeJar =
+      Files.createTempFile("test-scala3-tasty-bridge-direct-", ".jar")
+    try {
+      Files.copy(
+        stream,
+        bridgeJar,
+        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+      )
+      stream.close()
+      val urls = (bridgeJar +: compilerJars).map(_.toUri.toURL).toArray
+      val cl = new URLClassLoader(urls, ClassLoader.getPlatformClassLoader())
+      val prevCl = Thread.currentThread().getContextClassLoader
+      Thread.currentThread().setContextClassLoader(cl)
+      try {
+        val cls = Class.forName(
+          "scala.meta.internal.metals.tastybridge.CodehopTastyBridge",
+          true,
+          cl,
+        )
+        val m = cls.getMethod("inspectBatch", classOf[String])
+        m.invoke(null, batchJson).asInstanceOf[String]
+      } finally {
+        Thread.currentThread().setContextClassLoader(prevCl)
+        cl.close()
+      }
+    } finally {
+      Files.deleteIfExists(bridgeJar)
+    }
+  }
+
+  private def runScala3BatchAndIsolationCheck(scalaVersion: String): Unit = {
+    val gson = new Gson()
+    val tmpRoot = Files.createTempDirectory(s"metals-tasty-batch-$scalaVersion-")
+    val wsDir = tmpRoot.resolve("ws")
+    val srcDir = wsDir.resolve("src/main/scala/batch")
+    val outDir = tmpRoot.resolve("classes")
+    Files.createDirectories(srcDir)
+
+    val compilerJars = resolveScala3CompilerJars(scalaVersion)
+
+    val macrosSource =
+      """package batch
+        |import scala.quoted.*
+        |object BatchMacros {
+        |  inline def mac(x: Int): Int = ${ macImpl('x) }
+        |  def macImpl(x: Expr[Int])(using Quotes): Expr[Int] = '{ $x + 2 }
+        |}
+        |""".stripMargin
+    val macrosFile = srcDir.resolve("BatchMacros.scala")
+    Files.writeString(macrosFile, macrosSource, StandardCharsets.UTF_8)
+    compileScala3(compilerJars, compilerJars, outDir, Seq(macrosFile))
+
+    val alphaSource =
+      """package batch
+        |object AlphaExists {
+        |  def apply(s: String): Boolean = s.nonEmpty
+        |}
+        |class AlphaBox(val label: String) {
+        |  def this(n: Int) = this(n.toString)
+        |}
+        |object AlphaHelper {
+        |  def compute(x: Int): Int = x * 2
+        |  def compute(s: String): Int = s.length
+        |  inline def inc(x: Int): Int = x + 1
+        |}
+        |def topLevelCall(): Int = AlphaHelper.compute(7)
+        |object AlphaUse {
+        |  val sb = new java.lang.StringBuilder()
+        |  val a = sb.append(1)
+        |  val b = sb.append("hi")
+        |  val c = AlphaExists("ok")
+        |  val d = new AlphaBox("abc")
+        |  val d2 = AlphaBox(42)
+        |  val e = AlphaHelper.compute(1)
+        |  val f = AlphaHelper.compute("xyz")
+        |  val g = AlphaHelper.inc(10)
+        |  val h = BatchMacros.mac(20)
+        |  val plain = 123
+        |}
+        |""".stripMargin
+    val betaSource =
+      """package batch
+        |class BetaBox(val value: Int)
+        |object BetaHelper {
+        |  def id[T](x: T): T = x
+        |}
+        |object BetaUse {
+        |  val a = AlphaHelper.compute(99)
+        |  val b = new BetaBox(5)
+        |  val c = BetaHelper.id[String]("hello")
+        |  val d = List(1, 2).mkString
+        |  val e = "abc".r
+        |  val f = topLevelCall()
+        |}
+        |""".stripMargin
+    val singleSource =
+      """package batch
+        |object SingleOnly {
+        |  val x = AlphaHelper.compute(5)
+        |}
+        |""".stripMargin
+    val brokenSource =
+      """package batch
+        |object BrokenDoc {
+        |  val x = AlphaHelper.compute(11)
+        |}
+        |""".stripMargin
+    val uncompiledSource =
+      """package batch
+        |object UncompiledBatch {
+        |  val x = 1
+        |}
+        |""".stripMargin
+
+    val alphaFile = srcDir.resolve("Alpha.scala")
+    val betaFile = srcDir.resolve("Beta.scala")
+    val singleFile = srcDir.resolve("SingleOnly.scala")
+    val brokenFile = srcDir.resolve("BrokenDoc.scala")
+    val uncompiledFile = srcDir.resolve("UncompiledBatch.scala")
+
+    val alphaBytes = alphaSource.getBytes(StandardCharsets.UTF_8)
+    val betaBytes = betaSource.getBytes(StandardCharsets.UTF_8)
+    val singleBytes = singleSource.getBytes(StandardCharsets.UTF_8)
+    val brokenBytes = brokenSource.getBytes(StandardCharsets.UTF_8)
+    val uncompiledBytes = uncompiledSource.getBytes(StandardCharsets.UTF_8)
+
+    Files.write(alphaFile, alphaBytes)
+    Files.write(betaFile, betaBytes)
+    Files.write(singleFile, singleBytes)
+    Files.write(brokenFile, brokenBytes)
+    Files.write(uncompiledFile, uncompiledBytes)
+
+    compileScala3(
+      compilerJars,
+      compilerJars :+ outDir,
+      outDir,
+      Seq(alphaFile, betaFile, singleFile, brokenFile),
+    )
+
+    val alphaPositions = List(
+      posOfToken(alphaSource, "sb.append(1)", "append"),
+      posOfToken(alphaSource, "sb.append(\"hi\")", "append"),
+      posOfToken(alphaSource, "AlphaExists(\"ok\")", "AlphaExists"),
+      posOfToken(alphaSource, "new AlphaBox(\"abc\")", "new"),
+      posOfToken(alphaSource, "new AlphaBox(\"abc\")", "AlphaBox"),
+      posOfToken(alphaSource, "AlphaBox(42)", "AlphaBox"),
+      posOfToken(alphaSource, "AlphaHelper.compute(1)", "compute"),
+      posOfToken(alphaSource, "AlphaHelper.compute(\"xyz\")", "compute"),
+      posOfToken(alphaSource, "AlphaHelper.inc(10)", "inc"),
+      posOfToken(alphaSource, "BatchMacros.mac(20)", "mac"),
+      posOfToken(alphaSource, "AlphaHelper.compute(7)", "compute"),
+      posOfToken(alphaSource, "val plain = 123", "123"),
+    )
+    val betaPositions = List(
+      posOfToken(betaSource, "AlphaHelper.compute(99)", "compute"),
+      posOfToken(betaSource, "new BetaBox(5)", "BetaBox"),
+      posOfToken(betaSource, "BetaHelper.id[String](\"hello\")", "id"),
+      posOfToken(betaSource, "List(1, 2).mkString", "mkString"),
+      posOfToken(betaSource, "\"abc\".r", "r"),
+      posOfToken(betaSource, "topLevelCall()", "topLevelCall"),
+    )
+    val singlePositions = List(
+      posOfToken(singleSource, "AlphaHelper.compute(5)", "compute")
+    )
+    val brokenPositions = List(
+      posOfToken(brokenSource, "AlphaHelper.compute(11)", "compute")
+    )
+    val uncompiledPositions = List(
+      posOfToken(uncompiledSource, "val x = 1", "1")
+    )
+
+    def makeInput(
+        file: Path,
+        source: String,
+        bytes: Array[Byte],
+        positions: List[l.Position],
+    ): Scala3TastySelectionProvider.BatchDocumentInput = {
+      val md5 = ScalaCallsiteSelectionEvidence.md5Hex(bytes)
+      val sha256 = ScalaCallsiteSelectionEvidence.sha256Prefixed(bytes)
+      Scala3TastySelectionProvider.BatchDocumentInput(
+        docReq = ScalaCallsiteSelectionDocumentRequest(
+          uri = file.toUri.toString,
+          md5 = md5,
+          sourceSha256 = sha256,
+          positions = positions.asJava,
+        ),
+        docAbsPath = AbsolutePath(file),
+        sourceText = source,
+        verifiedMd5 = md5,
+        verifiedSha256 = sha256,
+      )
+    }
+
+    val alphaIn = makeInput(alphaFile, alphaSource, alphaBytes, alphaPositions)
+    val betaIn = makeInput(betaFile, betaSource, betaBytes, betaPositions)
+    val singleIn =
+      makeInput(singleFile, singleSource, singleBytes, singlePositions)
+    val brokenIn =
+      makeInput(brokenFile, brokenSource, brokenBytes, brokenPositions)
+    val uncompiledIn = makeInput(
+      uncompiledFile,
+      uncompiledSource,
+      uncompiledBytes,
+      uncompiledPositions,
+    )
+
+    val cpEntries = (Seq(outDir) ++ compilerJars).map(_.toString)
+    val scalacOpts = List("-deprecation")
+    val defaultLimits = ScalaCallsiteSelectionEvidence.effectiveLimits(null)
+
+    val provider = new Scala3TastySelectionProvider(AbsolutePath(wsDir))
+    try {
+      // 1. Multi-document batch vs single-doc exact bit-for-bit parity
+      val batchInputs = Seq(alphaIn, uncompiledIn, betaIn, singleIn)
+      val batchResults = Await.result(
+        provider.inspectBatch(
+          docs = batchInputs,
+          buildTargetId = "file:///ws?id=batch",
+          scalaVersion = scalaVersion,
+          platform = "jvm",
+          compilerJars = compilerJars,
+          classpathEntries = cpEntries,
+          compilerOptions = scalacOpts,
+          outputRootPath = outDir,
+          targetBaseDir = Some(wsDir),
+          limits = defaultLimits,
+          cancelToken = EmptyCancelToken,
+        ),
+        60.seconds,
+      )
+      assertEquals(batchResults.size, batchInputs.size)
+
+      val singleResults = batchInputs.map { in =>
+        Await.result(
+          provider.inspectDocument(
+            docReq = in.docReq,
+            docAbsPath = in.docAbsPath,
+            sourceText = in.sourceText,
+            verifiedMd5 = in.verifiedMd5,
+            verifiedSha256 = in.verifiedSha256,
+            buildTargetId = "file:///ws?id=batch",
+            scalaVersion = scalaVersion,
+            platform = "jvm",
+            compilerJars = compilerJars,
+            classpathEntries = cpEntries,
+            compilerOptions = scalacOpts,
+            outputRootPath = outDir,
+            targetBaseDir = Some(wsDir),
+            limits = defaultLimits,
+            cancelToken = EmptyCancelToken,
+          ),
+          60.seconds,
+        )
+      }
+
+      batchInputs.indices.foreach { i =>
+        assertEquals(batchResults(i).uri, batchInputs(i).docReq.uri)
+        assertEquals(
+          gson.toJson(batchResults(i)),
+          gson.toJson(singleResults(i)),
+          clues(s"Mismatch for doc $i (${batchInputs(i).docReq.uri}) on Scala $scalaVersion"),
+        )
+      }
+      assertEquals(batchResults(0).status, "AVAILABLE")
+      assertEquals(batchResults(1).status, "PRODUCT_ABSENT")
+      assertEquals(batchResults(2).status, "AVAILABLE")
+      assertEquals(batchResults(3).status, "AVAILABLE")
+
+      // Verify specific key assertions in Alpha and Beta
+      val alphaPosRes = batchResults(0).results.asScala.toSeq
+      assertEquals(alphaPosRes(2).selectedCallable.isSyntheticApply, true)
+      assertEquals(alphaPosRes(4).status, "AVAILABLE", clues(alphaPosRes(4)))
+      assertEquals(alphaPosRes(4).selectedCallable.isConstructor, true) // 'new AlphaBox("abc")' at AlphaBox
+      assertEquals(
+        alphaPosRes(4).selectedCallable.erasedJvmDescriptor,
+        "(Ljava/lang/String;)V",
+      )
+      assertEquals(alphaPosRes(5).status, "AVAILABLE", clues(alphaPosRes(5)))
+      assertEquals(alphaPosRes(5).selectedCallable.isConstructor, true) // universal apply 'AlphaBox(42)'
+      assertEquals(alphaPosRes(5).selectedCallable.erasedJvmDescriptor, "(I)V")
+      assertNotEquals(
+        alphaPosRes(4).selectedCallable.semanticdbSymbol,
+        alphaPosRes(5).selectedCallable.semanticdbSymbol,
+      )
+      assertEquals(alphaPosRes(8).status, "INLINE_EXPANDED")
+      assertEquals(alphaPosRes(9).status, "MACRO_EXPANDED")
+      assertEquals(alphaPosRes(10).selectedCallable.memberName, "compute")
+      assertEquals(alphaPosRes(11).status, "UNAVAILABLE")
+      assertEquals(alphaPosRes(11).reason, "NO_CALLSITE_AT_POSITION")
+
+      val betaPosRes = batchResults(2).results.asScala.toSeq
+      assertEquals(betaPosRes(0).selectedCallable.binaryOwner, "batch/AlphaHelper$")
+      assertEquals(betaPosRes(1).selectedCallable.isConstructor, true)
+      assertEquals(betaPosRes(2).selectedCallable.memberName, "id")
+      assertEquals(betaPosRes(3).selectedCallable.memberName, "mkString")
+      assertEquals(betaPosRes(4).selectedCallable.memberName, "r")
+      assertEquals(betaPosRes(5).selectedCallable.memberName, "topLevelCall")
+
+      // 2. Position-filtering parity: each single-position query matches full-doc query bit-for-bit
+      alphaPositions.zipWithIndex.foreach { case (pos, posIdx) =>
+        val singlePosIn = alphaIn.copy(
+          docReq = alphaIn.docReq.copy(positions = ju.Collections.singletonList(pos))
+        )
+        val filteredBatchRes = Await.result(
+          provider.inspectBatch(
+            docs = Seq(singlePosIn),
+            buildTargetId = "file:///ws?id=batch",
+            scalaVersion = scalaVersion,
+            platform = "jvm",
+            compilerJars = compilerJars,
+            classpathEntries = cpEntries,
+            compilerOptions = scalacOpts,
+            outputRootPath = outDir,
+            targetBaseDir = Some(wsDir),
+            limits = defaultLimits,
+            cancelToken = EmptyCancelToken,
+          ),
+          60.seconds,
+        )
+        assertEquals(filteredBatchRes.size, 1)
+        assertEquals(filteredBatchRes.head.status, "AVAILABLE")
+        assertEquals(filteredBatchRes.head.results.size(), 1)
+        assertEquals(
+          gson.toJson(filteredBatchRes.head.results.get(0)),
+          gson.toJson(alphaPosRes(posIdx)),
+          clues(s"Position-filtered mismatch at index $posIdx ($pos) on Scala $scalaVersion"),
+        )
+      }
+
+      // 3. Per-doc maxProducts bound in inspectBatch (Alpha has >1 .tasty files, SingleOnly has 1)
+      val boundedLimits = defaultLimits.copy(maxProducts = 1)
+      val boundedRes = Await.result(
+        provider.inspectBatch(
+          docs = Seq(alphaIn, singleIn),
+          buildTargetId = "file:///ws?id=batch",
+          scalaVersion = scalaVersion,
+          platform = "jvm",
+          compilerJars = compilerJars,
+          classpathEntries = cpEntries,
+          compilerOptions = scalacOpts,
+          outputRootPath = outDir,
+          targetBaseDir = Some(wsDir),
+          limits = boundedLimits,
+          cancelToken = EmptyCancelToken,
+        ),
+        60.seconds,
+      )
+      assertEquals(boundedRes(0).status, "UNAVAILABLE")
+      assertEquals(boundedRes(0).reason, "PRODUCT_BOUND")
+      assertEquals(boundedRes(1).status, "AVAILABLE")
+      assertEquals(gson.toJson(boundedRes(1)), gson.toJson(singleResults(3)))
+
+      // 4. Per-document error isolation via Scala3TastySelectionProvider.inspectBatch:
+      //    Corrupt BrokenDoc.tasty's ASTs section (keeping Positions intact so discovery matches it).
+      //    No mtime bump needed: tastySourceCache uses full-precision BasicFileAttributes + fileKey
+      //    and productSha256s are computed freshly on matched products.
+      val brokenTasty = outDir.resolve("batch/BrokenDoc.tasty")
+      val brokenTastyOrig = Files.readAllBytes(brokenTasty)
+      val brokenTastyCorrupt = corruptTastyAstsSection(brokenTastyOrig)
+      Files.write(brokenTasty, brokenTastyCorrupt)
+
+      val isolatedRes = Await.result(
+        provider.inspectBatch(
+          docs = Seq(alphaIn, brokenIn, betaIn),
+          buildTargetId = "file:///ws?id=batch",
+          scalaVersion = scalaVersion,
+          platform = "jvm",
+          compilerJars = compilerJars,
+          classpathEntries = cpEntries,
+          compilerOptions = scalacOpts,
+          outputRootPath = outDir,
+          targetBaseDir = Some(wsDir),
+          limits = defaultLimits,
+          cancelToken = EmptyCancelToken,
+        ),
+        60.seconds,
+      )
+      assertEquals(isolatedRes.size, 3)
+      assertEquals(isolatedRes(0).status, "AVAILABLE", clues(isolatedRes(0).reason))
+      assertEquals(gson.toJson(isolatedRes(0)), gson.toJson(singleResults(0)))
+      assertEquals(isolatedRes(1).status, "UNAVAILABLE")
+      assert(isolatedRes(1).reason != null && isolatedRes(1).reason.nonEmpty)
+      assertEquals(isolatedRes(1).compilerProduct, null)
+      assertEquals(isolatedRes(2).status, "AVAILABLE", clues(isolatedRes(2).reason))
+      assertEquals(gson.toJson(isolatedRes(2)), gson.toJson(singleResults(2)))
+
+      // 5. Direct bridge inspectBatch tests:
+      //    (a) truncated garbage .tasty file isolation
+      //    (b) duplicate .tasty file collision guard across two docs
+      val truncatedTasty = outDir.resolve("corruptpkg/Truncated.tasty")
+      Files.createDirectories(truncatedTasty.getParent)
+      Files.write(truncatedTasty, Array[Byte](1, 2, 3, 4, 5, 6, 7, 8))
+
+      def makeDirectDocObj(
+          uri: String,
+          source: String,
+          tastyFiles: Seq[Path],
+          positions: List[l.Position],
+      ): JsonObject = {
+        val o = new JsonObject()
+        o.addProperty("uri", uri)
+        o.addProperty("sourceText", source)
+        val tArr = new JsonArray()
+        tastyFiles.foreach(p => tArr.add(p.toAbsolutePath.normalize().toString))
+        o.add("tastyFiles", tArr)
+        val pArr = new JsonArray()
+        positions.foreach { p =>
+          val po = new JsonObject()
+          po.addProperty("line", p.getLine)
+          po.addProperty("character", p.getCharacter)
+          pArr.add(po)
+        }
+        o.add("positions", pArr)
+        o
+      }
+
+      def makeDirectBatchJson(
+          docObjs: Seq[JsonObject],
+          timeoutMs: Long = 30000L,
+      ): String = {
+        val root = new JsonObject()
+        root.addProperty("platform", "jvm")
+        val cpArr = new JsonArray()
+        cpEntries.foreach(cpArr.add)
+        root.add("classpath", cpArr)
+        root.addProperty(
+          "outputRoot",
+          outDir.toAbsolutePath.normalize().toString.replace('\\', '/'),
+        )
+        root.addProperty(
+          "workspaceRoot",
+          wsDir.toAbsolutePath.normalize().toString.replace('\\', '/'),
+        )
+        root.addProperty("timeoutMs", timeoutMs)
+        val docsArr = new JsonArray()
+        docObjs.foreach(docsArr.add)
+        root.add("documents", docsArr)
+        root.toString
+      }
+
+      val singleTasty = outDir.resolve("batch/SingleOnly.tasty")
+      val betaTasty = outDir.resolve("batch/BetaUse.tasty")
+
+      // (5a) Truncated garbage .tasty in batch -> only truncated doc fails
+      val truncResp = JsonParser
+        .parseString(
+          invokeBridgeInspectBatchDirect(
+            compilerJars,
+            makeDirectBatchJson(
+              Seq(
+                makeDirectDocObj(
+                  singleIn.docReq.uri,
+                  singleSource,
+                  Seq(singleTasty),
+                  singlePositions,
+                ),
+                makeDirectDocObj(
+                  "file:///ws/src/main/scala/batch/Truncated.scala",
+                  "package batch\nobject Truncated\n",
+                  Seq(truncatedTasty),
+                  List(new l.Position(0, 0)),
+                ),
+                makeDirectDocObj(
+                  betaIn.docReq.uri,
+                  betaSource,
+                  Seq(
+                    outDir.resolve("batch/BetaBox.tasty"),
+                    outDir.resolve("batch/BetaHelper.tasty"),
+                    betaTasty,
+                  ),
+                  betaPositions,
+                ),
+              )
+            ),
+          )
+        )
+        .getAsJsonObject
+      assertEquals(truncResp.get("status").getAsString, "AVAILABLE")
+      val truncDocs = truncResp.getAsJsonArray("documents")
+      assertEquals(truncDocs.size(), 3)
+      assertEquals(
+        truncDocs.get(0).getAsJsonObject.get("status").getAsString,
+        "AVAILABLE",
+        clues(truncResp.toString),
+      )
+      assertEquals(
+        truncDocs.get(1).getAsJsonObject.get("status").getAsString,
+        "UNAVAILABLE",
+      )
+      assertEquals(
+        truncDocs.get(2).getAsJsonObject.get("status").getAsString,
+        "AVAILABLE",
+      )
+
+      // (5b) Duplicate .tasty collision guard -> colliding docs fail cleanly, healthy sibling succeeds
+      val collideResp = JsonParser
+        .parseString(
+          invokeBridgeInspectBatchDirect(
+            compilerJars,
+            makeDirectBatchJson(
+              Seq(
+                makeDirectDocObj(
+                  singleIn.docReq.uri,
+                  singleSource,
+                  Seq(singleTasty),
+                  singlePositions,
+                ),
+                makeDirectDocObj(
+                  "file:///ws/src/main/scala/batch/DuplicateClaimant.scala",
+                  singleSource,
+                  Seq(singleTasty),
+                  singlePositions,
+                ),
+                makeDirectDocObj(
+                  betaIn.docReq.uri,
+                  betaSource,
+                  Seq(
+                    outDir.resolve("batch/BetaBox.tasty"),
+                    outDir.resolve("batch/BetaHelper.tasty"),
+                    betaTasty,
+                  ),
+                  betaPositions,
+                ),
+              )
+            ),
+          )
+        )
+        .getAsJsonObject
+      assertEquals(collideResp.get("status").getAsString, "AVAILABLE")
+      val collideDocs = collideResp.getAsJsonArray("documents")
+      assertEquals(collideDocs.size(), 3)
+      assertEquals(
+        collideDocs.get(0).getAsJsonObject.get("status").getAsString,
+        "AMBIGUOUS_TREE",
+      )
+      assertEquals(
+        collideDocs.get(0).getAsJsonObject.get("reason").getAsString,
+        "DUPLICATE_TASTY_FILE_IN_BATCH",
+      )
+      assertEquals(
+        collideDocs.get(1).getAsJsonObject.get("status").getAsString,
+        "AMBIGUOUS_TREE",
+      )
+      assertEquals(
+        collideDocs.get(1).getAsJsonObject.get("reason").getAsString,
+        "DUPLICATE_TASTY_FILE_IN_BATCH",
+      )
+      assertEquals(
+        collideDocs.get(2).getAsJsonObject.get("status").getAsString,
+        "AVAILABLE",
+      )
+
+      // (5c) P1-2: symlink alias canonical path collision guard
+      val aliasDir = tmpRoot.resolve("alias-classes")
+      Files.createSymbolicLink(aliasDir, outDir)
+      val singleAliasTasty = aliasDir.resolve("batch/SingleOnly.tasty")
+      val symlinkCollideResp = JsonParser
+        .parseString(
+          invokeBridgeInspectBatchDirect(
+            compilerJars,
+            makeDirectBatchJson(
+              Seq(
+                makeDirectDocObj(
+                  singleIn.docReq.uri,
+                  singleSource,
+                  Seq(singleTasty),
+                  singlePositions,
+                ),
+                makeDirectDocObj(
+                  "file:///ws/src/main/scala/batch/SymlinkAlias.scala",
+                  singleSource,
+                  Seq(singleAliasTasty),
+                  singlePositions,
+                ),
+                makeDirectDocObj(
+                  betaIn.docReq.uri,
+                  betaSource,
+                  Seq(
+                    outDir.resolve("batch/BetaBox.tasty"),
+                    outDir.resolve("batch/BetaHelper.tasty"),
+                    betaTasty,
+                  ),
+                  betaPositions,
+                ),
+              )
+            ),
+          )
+        )
+        .getAsJsonObject
+      assertEquals(symlinkCollideResp.get("status").getAsString, "AVAILABLE")
+      val symlinkCollideDocs = symlinkCollideResp.getAsJsonArray("documents")
+      assertEquals(symlinkCollideDocs.size(), 3)
+      assertEquals(
+        symlinkCollideDocs.get(0).getAsJsonObject.get("status").getAsString,
+        "AMBIGUOUS_TREE",
+      )
+      assertEquals(
+        symlinkCollideDocs.get(0).getAsJsonObject.get("reason").getAsString,
+        "DUPLICATE_TASTY_FILE_IN_BATCH",
+      )
+      assertEquals(
+        symlinkCollideDocs.get(1).getAsJsonObject.get("status").getAsString,
+        "AMBIGUOUS_TREE",
+      )
+      assertEquals(
+        symlinkCollideDocs.get(1).getAsJsonObject.get("reason").getAsString,
+        "DUPLICATE_TASTY_FILE_IN_BATCH",
+      )
+      assertEquals(
+        symlinkCollideDocs.get(2).getAsJsonObject.get("status").getAsString,
+        "AVAILABLE",
+      )
+
+      // (5d) P1-2: Foo.tasty vs Foo$.tasty trailing-`$` className collision guard
+      val dollarTasty = outDir.resolve("batch/SingleOnly$.tasty")
+      Files.copy(singleTasty, dollarTasty)
+      try {
+        val dollarCollideResp = JsonParser
+          .parseString(
+            invokeBridgeInspectBatchDirect(
+              compilerJars,
+              makeDirectBatchJson(
+                Seq(
+                  makeDirectDocObj(
+                    singleIn.docReq.uri,
+                    singleSource,
+                    Seq(singleTasty),
+                    singlePositions,
+                  ),
+                  makeDirectDocObj(
+                    "file:///ws/src/main/scala/batch/SingleOnlyDollar.scala",
+                    singleSource,
+                    Seq(dollarTasty),
+                    singlePositions,
+                  ),
+                  makeDirectDocObj(
+                    betaIn.docReq.uri,
+                    betaSource,
+                    Seq(
+                      outDir.resolve("batch/BetaBox.tasty"),
+                      outDir.resolve("batch/BetaHelper.tasty"),
+                      betaTasty,
+                    ),
+                    betaPositions,
+                  ),
+                )
+              ),
+            )
+          )
+          .getAsJsonObject
+        assertEquals(dollarCollideResp.get("status").getAsString, "AVAILABLE")
+        val dollarCollideDocs = dollarCollideResp.getAsJsonArray("documents")
+        assertEquals(dollarCollideDocs.size(), 3)
+        assertEquals(
+          dollarCollideDocs.get(0).getAsJsonObject.get("status").getAsString,
+          "AMBIGUOUS_TREE",
+        )
+        assertEquals(
+          dollarCollideDocs.get(0).getAsJsonObject.get("reason").getAsString,
+          "DUPLICATE_TASTY_FILE_IN_BATCH",
+        )
+        assertEquals(
+          dollarCollideDocs.get(1).getAsJsonObject.get("status").getAsString,
+          "AMBIGUOUS_TREE",
+        )
+        assertEquals(
+          dollarCollideDocs.get(1).getAsJsonObject.get("reason").getAsString,
+          "DUPLICATE_TASTY_FILE_IN_BATCH",
+        )
+        assertEquals(
+          dollarCollideDocs.get(2).getAsJsonObject.get("status").getAsString,
+          "AVAILABLE",
+        )
+      } finally {
+        Files.deleteIfExists(dollarTasty)
+      }
+
+      // (5e) P0-1: Multi-unit document timeout fails closed to TIMEOUT, never AVAILABLE
+      val alphaTastyPaths =
+        singleResults(0).compilerProduct.productPaths.asScala
+          .map(outDir.resolve)
+          .toSeq
+      assert(alphaTastyPaths.size > 1, clues(alphaTastyPaths))
+      val betaTastyPaths = Seq(
+        outDir.resolve("batch/BetaBox.tasty"),
+        outDir.resolve("batch/BetaHelper.tasty"),
+        betaTasty,
+      )
+      for (tinyTimeoutMs <- Seq(0L, 1L)) {
+        val timeoutResp = JsonParser
+          .parseString(
+            invokeBridgeInspectBatchDirect(
+              compilerJars,
+              makeDirectBatchJson(
+                Seq(
+                  makeDirectDocObj(
+                    alphaIn.docReq.uri,
+                    alphaSource,
+                    alphaTastyPaths,
+                    alphaPositions,
+                  ),
+                  makeDirectDocObj(
+                    betaIn.docReq.uri,
+                    betaSource,
+                    betaTastyPaths,
+                    betaPositions,
+                  ),
+                ),
+                timeoutMs = tinyTimeoutMs,
+              ),
+            )
+          )
+          .getAsJsonObject
+        val tDocs = timeoutResp.getAsJsonArray("documents")
+        assertEquals(tDocs.size(), 2)
+        if (tinyTimeoutMs == 0L) {
+          assertEquals(
+            timeoutResp.get("status").getAsString,
+            "TIMEOUT",
+            clues(timeoutResp.toString),
+          )
+          assertEquals(
+            tDocs.get(0).getAsJsonObject.get("status").getAsString,
+            "TIMEOUT",
+          )
+          assertEquals(
+            tDocs.get(0).getAsJsonObject.get("reason").getAsString,
+            "TASTY_INSPECTION_TIMEOUT",
+          )
+          assertEquals(
+            tDocs.get(1).getAsJsonObject.get("status").getAsString,
+            "TIMEOUT",
+          )
+        } else {
+          // With timeoutMs = 1L, TASTYCompiler cannot finish all units in 1ms:
+          // any uncompleted multi-unit doc must fail closed to TIMEOUT, never partial AVAILABLE.
+          for (idx <- 0 until 2) {
+            val dObj = tDocs.get(idx).getAsJsonObject
+            val st = dObj.get("status").getAsString
+            assert(
+              st == "TIMEOUT" || st == "AVAILABLE",
+              clues(dObj.toString),
+            )
+            if (st == "AVAILABLE") {
+              val resArr = dObj.getAsJsonArray("results")
+              val expectedSize =
+                if (idx == 0) alphaPositions.size else betaPositions.size
+              assertEquals(resArr.size(), expectedSize)
+              // If AVAILABLE, every expected callsite must actually be resolved (never partial!)
+              if (idx == 0) {
+                assertEquals(
+                  resArr.get(0).getAsJsonObject.get("status").getAsString,
+                  "AVAILABLE",
+                )
+                assertEquals(
+                  resArr.get(10).getAsJsonObject.get("status").getAsString,
+                  "AVAILABLE",
+                )
+              }
+            } else {
+              assertEquals(
+                dObj.get("reason").getAsString,
+                "TASTY_INSPECTION_TIMEOUT",
+              )
+            }
+          }
+        }
+      }
+    } finally {
+      provider.cancel()
+    }
+  }
+
   test("scala-3.3.9-tasty-selection-evidence") {
     runScala3VersionCheck("3.3.9")
   }
@@ -607,6 +1453,18 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
 
   test("scala-3.9.0-tasty-selection-evidence") {
     runScala3VersionCheck("3.9.0")
+  }
+
+  test("scala-3.3.9-tasty-batch-isolation-and-position-filtering") {
+    runScala3BatchAndIsolationCheck("3.3.9")
+  }
+
+  test("scala-3.7.4-tasty-batch-isolation-and-position-filtering") {
+    runScala3BatchAndIsolationCheck("3.7.4")
+  }
+
+  test("scala-3.9.0-tasty-batch-isolation-and-position-filtering") {
+    runScala3BatchAndIsolationCheck("3.9.0")
   }
 
   test("normalize-classpath-entry-for-hash-p0-1") {

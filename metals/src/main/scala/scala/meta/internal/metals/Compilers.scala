@@ -3000,61 +3000,110 @@ class Compilers(
                     .filter(_.nonEmpty)
                     .flatMap(d => Try(d.toAbsolutePath.toNIO).toOption)
 
-                val docFutures = checkedDocs.map {
-                  case FailedDoc(res) => Future.successful(res)
-                  case ReadyDoc(req, path, text, md5, sha256) =>
+                val resultsArray =
+                  new Array[ScalaCallsiteSelectionDocumentResult](
+                    checkedDocs.size
+                  )
+                val readyEntries =
+                  scala.collection.mutable.ArrayBuffer.empty[(Int, ReadyDoc)]
+                checkedDocs.zipWithIndex.foreach {
+                  case (FailedDoc(res), idx) =>
+                    resultsArray(idx) = res
+                  case (rd: ReadyDoc, idx) =>
+                    readyEntries += ((idx, rd))
+                }
+
+                val docsFuture: Future[Seq[ScalaCallsiteSelectionDocumentResult]] =
+                  if (readyEntries.isEmpty) {
+                    Future.successful(resultsArray.toSeq)
+                  } else {
                     val remainingMs =
                       math.max(0L, (deadlineNanos - System.nanoTime()) / 1000000L)
                     if (remainingMs <= 0L) {
-                      Future.successful(
-                        ScalaCallsiteSelectionEvidence.unavailableDocument(
-                          req,
-                          "TIMEOUT",
-                          "CALLSITE_SELECTION_TIMEOUT",
-                          Some(md5),
-                          Some(sha256),
-                        )
-                      )
-                    } else
+                      readyEntries.foreach { case (idx, rd) =>
+                        resultsArray(idx) =
+                          ScalaCallsiteSelectionEvidence.unavailableDocument(
+                            rd.req,
+                            "TIMEOUT",
+                            "CALLSITE_SELECTION_TIMEOUT",
+                            Some(rd.md5),
+                            Some(rd.sha256),
+                          )
+                      }
+                      Future.successful(resultsArray.toSeq)
+                    } else {
                       outputRootOpt match {
                         case None =>
-                          Future.successful(
-                            ScalaCallsiteSelectionEvidence.unavailableDocument(
-                              req,
-                              "PRODUCT_ABSENT",
-                              "OUTPUT_ROOT_UNAVAILABLE",
-                              Some(md5),
-                              Some(sha256),
-                            )
-                          )
+                          readyEntries.foreach { case (idx, rd) =>
+                            resultsArray(idx) =
+                              ScalaCallsiteSelectionEvidence.unavailableDocument(
+                                rd.req,
+                                "PRODUCT_ABSENT",
+                                "OUTPUT_ROOT_UNAVAILABLE",
+                                Some(rd.md5),
+                                Some(rd.sha256),
+                              )
+                          }
+                          Future.successful(resultsArray.toSeq)
                         case Some(outRoot) =>
-                          val docLimits = limits.copy(
+                          val batchLimits = limits.copy(
                             timeoutMs = math.min(
                               limits.timeoutMs.toLong,
                               remainingMs,
                             ).toInt
                           )
-                          scala3TastySelectionProvider.inspectDocument(
-                            docReq = req,
-                            docAbsPath = path,
-                            sourceText = text,
-                            verifiedMd5 = md5,
-                            verifiedSha256 = sha256,
-                            buildTargetId = params.buildTargetId,
-                            scalaVersion = scalaVersion,
-                            platform = platform,
-                            compilerJars = compilerJars,
-                            classpathEntries = classpathEntries,
-                            compilerOptions = scalaTarget.options,
-                            outputRootPath = outRoot,
-                            targetBaseDir = targetBaseDir,
-                            limits = docLimits,
-                            cancelToken = cancelToken,
-                          )
+                          val batchInputs = readyEntries.map { case (_, rd) =>
+                            Scala3TastySelectionProvider.BatchDocumentInput(
+                              docReq = rd.req,
+                              docAbsPath = rd.path,
+                              sourceText = rd.text,
+                              verifiedMd5 = rd.md5,
+                              verifiedSha256 = rd.sha256,
+                            )
+                          }.toSeq
+                          scala3TastySelectionProvider
+                            .inspectBatch(
+                              docs = batchInputs,
+                              buildTargetId = params.buildTargetId,
+                              scalaVersion = scalaVersion,
+                              platform = platform,
+                              compilerJars = compilerJars,
+                              classpathEntries = classpathEntries,
+                              compilerOptions = scalaTarget.options,
+                              outputRootPath = outRoot,
+                              targetBaseDir = targetBaseDir,
+                              limits = batchLimits,
+                              cancelToken = cancelToken,
+                            )
+                            .map { batchResults =>
+                              var j = 0
+                              while (
+                                j < readyEntries.size && j < batchResults.size
+                              ) {
+                                resultsArray(readyEntries(j)._1) =
+                                  batchResults(j)
+                                j += 1
+                              }
+                              while (j < readyEntries.size) {
+                                val (origIdx, rd) = readyEntries(j)
+                                resultsArray(origIdx) =
+                                  ScalaCallsiteSelectionEvidence
+                                    .unavailableDocument(
+                                      rd.req,
+                                      "UNAVAILABLE",
+                                      "INCOMPLETE_BATCH_DOCUMENT_CENSUS",
+                                      Some(rd.md5),
+                                      Some(rd.sha256),
+                                    )
+                                j += 1
+                              }
+                              resultsArray.toSeq
+                            }
                       }
-                }
+                    }
+                  }
 
-                Future.sequence(docFutures).map { docs =>
+                docsFuture.map { docs =>
                   cancelToken.checkCanceled()
                   ScalaCallsiteSelectionEvidence.bounded(
                     ScalaCallsiteSelectionResult(
