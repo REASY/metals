@@ -732,6 +732,31 @@ final class ScalaCallsiteSelectionProvider(
     else mod
   }
 
+  private def extractConcreteReceiverSymbol(
+      tpe: Type,
+      targetOwner: Symbol
+  ): Symbol = {
+    val norm = tpe.widen.dealias
+    norm match {
+      case ExistentialType(_, underlying) =>
+        extractConcreteReceiverSymbol(underlying, targetOwner)
+      case RefinedType(parents, _) =>
+        val parentSyms = parents.flatMap { p =>
+          val sym = extractConcreteReceiverSymbol(p, targetOwner)
+          if (sym != null && sym != NoSymbol && !sym.isRefinementClass) Some(sym)
+          else None
+        }
+        parentSyms
+          .find(s => sameOwner(normalizeOwnerSymbol(s), targetOwner))
+          .orElse(parentSyms.find(s => normalizeOwnerSymbol(s).isSubClass(targetOwner)))
+          .orElse(parentSyms.headOption)
+          .getOrElse(NoSymbol)
+      case _ =>
+        val sym = norm.typeSymbol
+        if (sym != null && sym.isRefinementClass) NoSymbol else sym
+    }
+  }
+
   private def buildReceiverJson(
       c: CallCandidate,
       targetOwner: Symbol,
@@ -746,8 +771,11 @@ final class ScalaCallsiteSelectionProvider(
         } else if (qual.tpe == null || qual.tpe == NoType || qual.tpe.isError) {
           None
         } else {
-          val rawRecv = qual.tpe.widen.dealias.typeSymbol
-          if (rawRecv == null || rawRecv == NoSymbol || rawRecv.isPackage || rawRecv.isPackageClass) {
+          val rawRecv = extractConcreteReceiverSymbol(qual.tpe, targetOwner)
+          if (
+            rawRecv == null || rawRecv == NoSymbol ||
+            rawRecv.isPackage || rawRecv.isPackageClass || rawRecv.isRefinementClass
+          ) {
             None
           } else {
             val recvOwner = normalizeOwnerSymbol(rawRecv)
