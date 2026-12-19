@@ -1253,6 +1253,54 @@ object CodehopTastyBridge {
           (cur, argsBuf.toList)
         }
 
+        def isSyntheticDefaultArgGetter(s: Symbol, tree: Tree, outer: Tree): Boolean = {
+          if (s == Symbol.noSymbol) return false
+          val dsym = dsymOf(s)
+          val isDefaultKind =
+            dsym != null && dsym.exists && (
+              try dsym.name.is(dotty.tools.dotc.core.NameKinds.DefaultGetterName)
+              catch { case _: Throwable => false }
+            )
+          val hasDefaultName =
+            isDefaultKind ||
+              s.name.contains("$default$") ||
+              (dsym != null && dsym.exists && dsym.name.toString.contains("$default$"))
+          if (!hasDefaultName) return false
+          val sp = tpdOf(tree).span
+          val explicitInSource =
+            sp.exists && sp.start >= 0 && sp.end <= code.length && sp.start < sp.end &&
+              code.substring(sp.start, sp.end).contains("$default$")
+          !explicitInSource && (
+            isDefaultKind ||
+              s.flags.is(Flags.Synthetic) ||
+              s.flags.is(Flags.Artifact) ||
+              sp.isSynthetic ||
+              tpdOf(outer).span.isSynthetic
+          )
+        }
+
+        def unwrapQualSymbol(q: Term): Symbol =
+          q match {
+            case TypeApply(fun, _) => unwrapQualSymbol(fun)
+            case _ => q.symbol
+          }
+
+        def isOrdinaryMethodDef(s: Symbol): Boolean =
+          s != Symbol.noSymbol &&
+            s.isDefDef &&
+            !s.flags.is(Flags.FieldAccessor) &&
+            !s.flags.is(Flags.CaseAccessor) &&
+            !s.flags.is(Flags.ParamAccessor) &&
+            !s.flags.is(Flags.Module)
+
+        def markInsertedApplyQualifier(q: Term): Unit = {
+          insertedApplyQualifiers.put(q.asInstanceOf[AnyRef], java.lang.Boolean.TRUE)
+          q match {
+            case TypeApply(fun, _) => markInsertedApplyQualifier(fun)
+            case _ => ()
+          }
+        }
+
         val traverser = new TreeTraverser {
           override def traverseTree(tree: Tree)(owner: Symbol): Unit = {
             if (batchTimedOut || docState.timedOut || docState.boundExceeded) return
@@ -1331,25 +1379,29 @@ object CodehopTastyBridge {
                     val isApplyName = sel.name == "apply"
                     val explicitNameSpan = explicitSelectNameSpan(sel)
                     val insertedApply = isApplyName && explicitNameSpan.isEmpty
-                    val tokSpan =
-                      if (insertedApply) qualifierTokenSpan(qual)
-                      else explicitNameSpan.orElse(spanOf(sel))
-                    val exprSpan = spanOf(app).orElse(spanOf(sel))
-                    if (insertedApply) {
-                      insertedApplyQualifiers.put(qual.asInstanceOf[AnyRef], java.lang.Boolean.TRUE)
-                    }
-                    (tokSpan, exprSpan) match {
-                      case (Some((ts, te)), Some((es, ee))) =>
-                        if (sym.flags.is(Flags.Macro)) {
-                          docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
-                        } else if (sym.flags.is(Flags.Inline)) {
-                          docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                        } else if (docState.hasRequestedOffsetIn(ts, te)) {
-                          buildCallable(sym, qualOpt = Some(qual), insertedApply = insertedApply).foreach { c =>
-                            docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                    val qualIsOrdinaryDef =
+                      insertedApply && isOrdinaryMethodDef(unwrapQualSymbol(qual))
+                    if (!isSyntheticDefaultArgGetter(sym, sel, app) && !qualIsOrdinaryDef) {
+                      val tokSpan =
+                        if (insertedApply) qualifierTokenSpan(qual)
+                        else explicitNameSpan.orElse(spanOf(sel))
+                      val exprSpan = spanOf(app).orElse(spanOf(sel))
+                      if (insertedApply) {
+                        markInsertedApplyQualifier(qual)
+                      }
+                      (tokSpan, exprSpan) match {
+                        case (Some((ts, te)), Some((es, ee))) =>
+                          if (sym.flags.is(Flags.Macro)) {
+                            docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                          } else if (sym.flags.is(Flags.Inline)) {
+                            docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                          } else if (docState.hasRequestedOffsetIn(ts, te)) {
+                            buildCallable(sym, qualOpt = Some(qual), insertedApply = insertedApply).foreach { c =>
+                              docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                            }
                           }
-                        }
-                      case _ => ()
+                        case _ => ()
+                      }
                     }
                     traverseTree(qual)(owner)
                     argLists.foreach(_.foreach(traverseTree(_)(owner)))
@@ -1359,20 +1411,22 @@ object CodehopTastyBridge {
                         (id.symbol.isDefDef || id.symbol.isClassConstructor) =>
                     markHandled(id)
                     val sym = id.symbol
-                    val tokSpan = spanOf(id)
-                    val exprSpan = spanOf(app).orElse(tokSpan)
-                    (tokSpan, exprSpan) match {
-                      case (Some((ts, te)), Some((es, ee))) =>
-                        if (sym.flags.is(Flags.Macro)) {
-                          docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
-                        } else if (sym.flags.is(Flags.Inline)) {
-                          docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                        } else if (docState.hasRequestedOffsetIn(ts, te)) {
-                          buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
-                            docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                    if (!isSyntheticDefaultArgGetter(sym, id, app)) {
+                      val tokSpan = spanOf(id)
+                      val exprSpan = spanOf(app).orElse(tokSpan)
+                      (tokSpan, exprSpan) match {
+                        case (Some((ts, te)), Some((es, ee))) =>
+                          if (sym.flags.is(Flags.Macro)) {
+                            docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                          } else if (sym.flags.is(Flags.Inline)) {
+                            docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                          } else if (docState.hasRequestedOffsetIn(ts, te)) {
+                            buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
+                              docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                            }
                           }
-                        }
-                      case _ => ()
+                        case _ => ()
+                      }
                     }
                     argLists.foreach(_.foreach(traverseTree(_)(owner)))
 
@@ -1380,49 +1434,56 @@ object CodehopTastyBridge {
                     super.traverseTree(tree)(owner)
                 }
 
-              case ta @ TypeApply(fun, _) =>
+              case ta @ TypeApply(fun, _)
+                  if !insertedApplyQualifiers.containsKey(ta.asInstanceOf[AnyRef]) =>
                 fun match {
                   case sel @ Select(qual, _)
-                      if sel.symbol != Symbol.noSymbol &&
+                      if !insertedApplyQualifiers.containsKey(sel.asInstanceOf[AnyRef]) &&
+                        sel.symbol != Symbol.noSymbol &&
                         (sel.symbol.isDefDef || sel.symbol.isClassConstructor) =>
                     markHandled(sel)
                     val sym = sel.symbol
-                    val tokSpan = explicitSelectNameSpan(sel).orElse(spanOf(sel))
-                    val exprSpan = spanOf(ta).orElse(spanOf(sel))
-                    (tokSpan, exprSpan) match {
-                      case (Some((ts, te)), Some((es, ee))) =>
-                        if (sym.flags.is(Flags.Macro)) {
-                          docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
-                        } else if (sym.flags.is(Flags.Inline)) {
-                          docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                        } else if (docState.hasRequestedOffsetIn(ts, te)) {
-                          buildCallable(sym, qualOpt = Some(qual), insertedApply = false).foreach { c =>
-                            docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                    if (!isSyntheticDefaultArgGetter(sym, sel, ta)) {
+                      val tokSpan = explicitSelectNameSpan(sel).orElse(spanOf(sel))
+                      val exprSpan = spanOf(ta).orElse(spanOf(sel))
+                      (tokSpan, exprSpan) match {
+                        case (Some((ts, te)), Some((es, ee))) =>
+                          if (sym.flags.is(Flags.Macro)) {
+                            docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                          } else if (sym.flags.is(Flags.Inline)) {
+                            docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                          } else if (docState.hasRequestedOffsetIn(ts, te)) {
+                            buildCallable(sym, qualOpt = Some(qual), insertedApply = false).foreach { c =>
+                              docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                            }
                           }
-                        }
-                      case _ => ()
+                        case _ => ()
+                      }
                     }
                     traverseTree(qual)(owner)
 
                   case id @ Ident(_)
-                      if id.symbol != Symbol.noSymbol &&
+                      if !insertedApplyQualifiers.containsKey(id.asInstanceOf[AnyRef]) &&
+                        id.symbol != Symbol.noSymbol &&
                         (id.symbol.isDefDef || id.symbol.isClassConstructor) =>
                     markHandled(id)
                     val sym = id.symbol
-                    val tokSpan = spanOf(id)
-                    val exprSpan = spanOf(ta).orElse(tokSpan)
-                    (tokSpan, exprSpan) match {
-                      case (Some((ts, te)), Some((es, ee))) =>
-                        if (sym.flags.is(Flags.Macro)) {
-                          docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
-                        } else if (sym.flags.is(Flags.Inline)) {
-                          docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                        } else if (docState.hasRequestedOffsetIn(ts, te)) {
-                          buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
-                            docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                    if (!isSyntheticDefaultArgGetter(sym, id, ta)) {
+                      val tokSpan = spanOf(id)
+                      val exprSpan = spanOf(ta).orElse(tokSpan)
+                      (tokSpan, exprSpan) match {
+                        case (Some((ts, te)), Some((es, ee))) =>
+                          if (sym.flags.is(Flags.Macro)) {
+                            docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                          } else if (sym.flags.is(Flags.Inline)) {
+                            docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                          } else if (docState.hasRequestedOffsetIn(ts, te)) {
+                            buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
+                              docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                            }
                           }
-                        }
-                      case _ => ()
+                        case _ => ()
+                      }
                     }
 
                   case _ =>
@@ -1434,20 +1495,22 @@ object CodehopTastyBridge {
                     sel.symbol != Symbol.noSymbol &&
                     sel.symbol.isDefDef && !sel.symbol.isClassConstructor =>
                 val sym = sel.symbol
-                val tokSpan = explicitSelectNameSpan(sel)
-                val exprSpan = spanOf(sel)
-                (tokSpan, exprSpan) match {
-                  case (Some((ts, te)), Some((es, ee))) =>
-                    if (sym.flags.is(Flags.Macro)) {
-                      docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
-                    } else if (sym.flags.is(Flags.Inline)) {
-                      docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                    } else if (docState.hasRequestedOffsetIn(ts, te)) {
-                      buildCallable(sym, qualOpt = Some(qual), insertedApply = false).foreach { c =>
-                        docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                if (!isSyntheticDefaultArgGetter(sym, sel, sel)) {
+                  val tokSpan = explicitSelectNameSpan(sel)
+                  val exprSpan = spanOf(sel)
+                  (tokSpan, exprSpan) match {
+                    case (Some((ts, te)), Some((es, ee))) =>
+                      if (sym.flags.is(Flags.Macro)) {
+                        docState.inlineds += InlinedSpan(ts, te, es, ee, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                      } else if (sym.flags.is(Flags.Inline)) {
+                        docState.inlineds += InlinedSpan(ts, te, es, ee, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                      } else if (docState.hasRequestedOffsetIn(ts, te)) {
+                        buildCallable(sym, qualOpt = Some(qual), insertedApply = false).foreach { c =>
+                          docState.candidates += CallCandidate(ts, te, es, ee, ts, c)
+                        }
                       }
-                    }
-                  case _ => ()
+                    case _ => ()
+                  }
                 }
                 traverseTree(qual)(owner)
 
@@ -1456,14 +1519,16 @@ object CodehopTastyBridge {
                     id.symbol != Symbol.noSymbol &&
                     id.symbol.isDefDef && !id.symbol.isClassConstructor =>
                 val sym = id.symbol
-                spanOf(id).foreach { case (ts, te) =>
-                  if (sym.flags.is(Flags.Macro)) {
-                    docState.inlineds += InlinedSpan(ts, te, ts, te, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
-                  } else if (sym.flags.is(Flags.Inline)) {
-                    docState.inlineds += InlinedSpan(ts, te, ts, te, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
-                  } else if (docState.hasRequestedOffsetIn(ts, te)) {
-                    buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
-                      docState.candidates += CallCandidate(ts, te, ts, te, ts, c)
+                if (!isSyntheticDefaultArgGetter(sym, id, id)) {
+                  spanOf(id).foreach { case (ts, te) =>
+                    if (sym.flags.is(Flags.Macro)) {
+                      docState.inlineds += InlinedSpan(ts, te, ts, te, "MACRO_EXPANDED", "SCALA3_MACRO_CALL")
+                    } else if (sym.flags.is(Flags.Inline)) {
+                      docState.inlineds += InlinedSpan(ts, te, ts, te, "INLINE_EXPANDED", "SCALA3_INLINE_CALL")
+                    } else if (docState.hasRequestedOffsetIn(ts, te)) {
+                      buildCallable(sym, qualOpt = None, insertedApply = false).foreach { c =>
+                        docState.candidates += CallCandidate(ts, te, ts, te, ts, c)
+                      }
                     }
                   }
                 }
