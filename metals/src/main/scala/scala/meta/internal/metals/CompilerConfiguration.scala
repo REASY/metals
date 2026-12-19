@@ -393,9 +393,7 @@ class CompilerConfiguration(
       val rawOptions = enrichWithReleaseOption(scalaTarget) ++ additionalOptions
       val options =
         if (stripFatalWarnings)
-          rawOptions.filterNot(opt =>
-            opt == "-Xfatal-warnings" || opt == "-Werror"
-          )
+          CompilerConfiguration.stripFatalWarningOptions(rawOptions)
         else rawOptions
       // Best Effort option `-Ybest-effort` is useless for PC,
       // and it may unnecesarily dump semanticdb and tasty files
@@ -778,6 +776,46 @@ object CompilerConfiguration {
       case _ =>
         (version, None)
     }
+
+  private[metals] def stripFatalWarningOptions(
+      options: Seq[String]
+  ): Seq[String] = {
+    def downgradeWconfRules(spec: String): String =
+      spec
+        .split(",")
+        .map { rawRule =>
+          val rule = rawRule.trim
+          val lastColon = rule.lastIndexOf(':')
+          if (lastColon > 0 && lastColon + 1 < rule.length) {
+            val action = rule.substring(lastColon + 1).trim
+            if (action.equalsIgnoreCase("error"))
+              rule.substring(0, lastColon + 1) + "warning"
+            else if (action.equalsIgnoreCase("e"))
+              rule.substring(0, lastColon + 1) + "w"
+            else rule
+          } else rule
+        }
+        .mkString(",")
+
+    val out = List.newBuilder[String]
+    var i = 0
+    while (i < options.length) {
+      val opt = options(i)
+      if (opt == "-Xfatal-warnings" || opt == "-Werror") {
+        // drop fatal-warning promotion flag for batch callsite PC only
+      } else if (opt.startsWith("-Wconf:")) {
+        out += ("-Wconf:" + downgradeWconfRules(opt.stripPrefix("-Wconf:")))
+      } else if (opt == "-Wconf" && i + 1 < options.length) {
+        out += opt
+        out += downgradeWconfRules(options(i + 1))
+        i += 1
+      } else {
+        out += opt
+      }
+      i += 1
+    }
+    out.result()
+  }
 
   private def warnJdkVersionMismatch(
       projectJdk: Int,

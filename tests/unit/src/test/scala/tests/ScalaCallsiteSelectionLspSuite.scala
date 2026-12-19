@@ -893,4 +893,93 @@ class ScalaCallsiteSelectionLspSuite
       assertEquals(fbRow.receiver.relationshipKind, "EXACT_OWNER")
     }
   }
+
+  test("scala2-wconf-error-downgraded-and-varargs-receiver-unwrapped") {
+    cleanWorkspace()
+    val warnAndVarargsCode =
+      """|package demo
+         |
+         |import scala.util.Try
+         |
+         |object WconfAndVarargs {
+         |  def sumAll(xs: Int*): Seq[Int] = xs.map(_ + 1)
+         |}
+         |""".stripMargin
+    val realErrCode =
+      """|package demo
+         |
+         |object WconfRealErr {
+         |  val broken: Int = "not-an-int"
+         |}
+         |""".stripMargin
+    for {
+      _ <- initialize(
+        s"""|/metals.json
+            |{
+            |  "a": {
+            |    "scalaVersion": "2.13.18",
+            |    "scalacOptions": ["-Wunused:imports", "-Wconf:any:error,cat=deprecation:silent"]
+            |  }
+            |}
+            |/a/src/main/scala/demo/WconfAndVarargs.scala
+            |$warnAndVarargsCode
+            |/a/src/main/scala/demo/WconfRealErr.scala
+            |$realErrCode
+            |""".stripMargin
+      )
+      _ <- server.didOpenAndFocus("a/src/main/scala/demo/WconfAndVarargs.scala")
+      warnPath = server.toPath("a/src/main/scala/demo/WconfAndVarargs.scala")
+      errPath = server.toPath("a/src/main/scala/demo/WconfRealErr.scala")
+      warnBytes = Files.readAllBytes(warnPath.toNIO)
+      errBytes = Files.readAllBytes(errPath.toNIO)
+      targetId = server.server.buildTargets
+        .inverseSources(warnPath)
+        .get
+        .getUri
+      result <- server.fullServer
+        .scalaCallsiteSelectionEvidence(
+          ScalaCallsiteSelectionParams(
+            format = ScalaCallsiteSelectionEvidence.FormatVersion,
+            buildTargetId = targetId,
+            documents = List(
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = warnPath.toURI.toString,
+                md5 = ScalaCallsiteSelectionEvidence.md5Hex(warnBytes),
+                sourceSha256 =
+                  ScalaCallsiteSelectionEvidence.sha256Prefixed(warnBytes),
+                positions = List(
+                  posOfToken(warnAndVarargsCode, "xs.map(_ + 1)", "map")
+                ).asJava,
+              ),
+              ScalaCallsiteSelectionDocumentRequest(
+                uri = errPath.toURI.toString,
+                md5 = ScalaCallsiteSelectionEvidence.md5Hex(errBytes),
+                sourceSha256 =
+                  ScalaCallsiteSelectionEvidence.sha256Prefixed(errBytes),
+                positions = List(
+                  posOfToken(realErrCode, "\"not-an-int\"", "\"not-an-int\"")
+                ).asJava,
+              ),
+            ).asJava,
+            limits = ScalaCallsiteSelectionLimits(2048, 64, 30000),
+          )
+        )
+        .asScala
+    } yield {
+      assertEquals(result.status, "AVAILABLE", clues(result.reason))
+      val warnDoc = result.documents.get(0)
+      assertEquals(warnDoc.status, "AVAILABLE", clues(warnDoc.reason))
+      val row = warnDoc.results.get(0)
+      assertEquals(row.status, "AVAILABLE", clues(row.reason))
+      val sel = row.selectedCallable
+      assertEquals(sel.memberName, "map")
+      assert(sel.receiver != null)
+      assert(!sel.receiver.ownerSymbol.contains("<repeated>"), clues(sel.receiver.ownerSymbol))
+      assertEquals(sel.receiver.binaryOwner, "scala/collection/immutable/Seq")
+
+      val errDoc = result.documents.get(1)
+      assertEquals(errDoc.status, "DOCUMENT_DIAGNOSTICS", clues(errDoc.reason))
+      assertEquals(errDoc.reason, "COMPILER_ERROR")
+    }
+  }
 }
