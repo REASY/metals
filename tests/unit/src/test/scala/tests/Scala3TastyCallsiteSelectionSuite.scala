@@ -755,14 +755,37 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
         |class BetaBox(val value: Int)
         |object BetaHelper {
         |  def id[T](x: T): T = x
+        |  def check(cond: Boolean, clue: String = "default"): Unit = ()
+        |  def checkGen[A](x: A, clue: String = "default"): A = x
+        |  final class ApplyHelper {
+        |    def apply(x: Int): Int = x + 1
+        |  }
+        |  def lift[A]: ApplyHelper = new ApplyHelper()
+        |  def plainLift: ApplyHelper = new ApplyHelper()
+        |  final class Box(val x: Int)
+        |  object Box {
+        |    def apply(x: Int): Box = new Box(x)
+        |  }
         |}
         |object BetaUse {
+        |  def checkLocal(cond: Boolean, clue: String = "local"): Unit = ()
+        |  def liftLocal[A]: BetaHelper.ApplyHelper = new BetaHelper.ApplyHelper()
+        |  val fn: Int => Int = (x: Int) => x + 1
+        |  def runFnParam(f: Int => Int): Int = f(1)
         |  val a = AlphaHelper.compute(99)
         |  val b = new BetaBox(5)
         |  val c = BetaHelper.id[String]("hello")
         |  val d = List(1, 2).mkString
         |  val e = "abc".r
         |  val f = topLevelCall()
+        |  val g = BetaHelper.check(true)
+        |  val g2 = checkLocal(true)
+        |  val g3 = BetaHelper.checkGen(1)
+        |  val h = BetaHelper.lift[String](42)
+        |  val h2 = liftLocal[String](42)
+        |  val h3 = BetaHelper.plainLift(42)
+        |  val p1 = BetaHelper.Box(1)
+        |  val p2 = fn(1)
         |}
         |""".stripMargin
     val singleSource =
@@ -830,6 +853,15 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       posOfToken(betaSource, "List(1, 2).mkString", "mkString"),
       posOfToken(betaSource, "\"abc\".r", "r"),
       posOfToken(betaSource, "topLevelCall()", "topLevelCall"),
+      posOfToken(betaSource, "BetaHelper.check(true)", "check"),
+      posOfToken(betaSource, "checkLocal(true)", "checkLocal"),
+      posOfToken(betaSource, "BetaHelper.checkGen(1)", "checkGen"),
+      posOfToken(betaSource, "BetaHelper.lift[String](42)", "lift"),
+      posOfToken(betaSource, "liftLocal[String](42)", "liftLocal"),
+      posOfToken(betaSource, "BetaHelper.plainLift(42)", "plainLift"),
+      posOfToken(betaSource, "BetaHelper.Box(1)", "Box"),
+      posOfToken(betaSource, "val p2 = fn(1)", "fn"),
+      posOfToken(betaSource, "runFnParam(f: Int => Int): Int = f(1)", "f(1)"),
     )
     val singlePositions = List(
       posOfToken(singleSource, "AlphaHelper.compute(5)", "compute")
@@ -967,6 +999,33 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       assertEquals(betaPosRes(3).selectedCallable.memberName, "mkString")
       assertEquals(betaPosRes(4).selectedCallable.memberName, "r")
       assertEquals(betaPosRes(5).selectedCallable.memberName, "topLevelCall")
+      // Bug A: default-argument getters must not cause AMBIGUOUS
+      assertEquals(betaPosRes(6).status, "AVAILABLE", clues(betaPosRes(6)))
+      assertEquals(betaPosRes(6).selectedCallable.memberName, "check")
+      assertEquals(betaPosRes(7).status, "AVAILABLE", clues(betaPosRes(7)))
+      assertEquals(betaPosRes(7).selectedCallable.memberName, "checkLocal")
+      assertEquals(betaPosRes(8).status, "AVAILABLE", clues(betaPosRes(8)))
+      assertEquals(betaPosRes(8).selectedCallable.memberName, "checkGen")
+      // Bug B: synthetic .apply on ordinary DefDef resolves to the DefDef, not AMBIGUOUS
+      assertEquals(betaPosRes(9).status, "AVAILABLE", clues(betaPosRes(9)))
+      assertEquals(betaPosRes(9).selectedCallable.memberName, "lift")
+      assertEquals(betaPosRes(10).status, "AVAILABLE", clues(betaPosRes(10)))
+      assertEquals(betaPosRes(10).selectedCallable.memberName, "liftLocal")
+      assertEquals(betaPosRes(11).status, "AVAILABLE", clues(betaPosRes(11)))
+      assertEquals(betaPosRes(11).selectedCallable.memberName, "plainLift")
+      // Positive controls: companion object apply & val/param Function1.apply still resolve to apply
+      assertEquals(betaPosRes(12).status, "AVAILABLE", clues(betaPosRes(12)))
+      assertEquals(betaPosRes(12).selectedCallable.memberName, "apply")
+      assertEquals(betaPosRes(12).selectedCallable.isSyntheticApply, true)
+      assertEquals(betaPosRes(12).selectedCallable.binaryOwner, "batch/BetaHelper$Box$")
+      assertEquals(betaPosRes(13).status, "AVAILABLE", clues(betaPosRes(13)))
+      assertEquals(betaPosRes(13).selectedCallable.memberName, "apply")
+      assertEquals(betaPosRes(13).selectedCallable.isSyntheticApply, true)
+      assertEquals(betaPosRes(13).selectedCallable.binaryOwner, "scala/Function1")
+      assertEquals(betaPosRes(14).status, "AVAILABLE", clues(betaPosRes(14)))
+      assertEquals(betaPosRes(14).selectedCallable.memberName, "apply")
+      assertEquals(betaPosRes(14).selectedCallable.isSyntheticApply, true)
+      assertEquals(betaPosRes(14).selectedCallable.binaryOwner, "scala/Function1")
 
       // 2. Position-filtering parity: each single-position query matches full-doc query bit-for-bit
       alphaPositions.zipWithIndex.foreach { case (pos, posIdx) =>
