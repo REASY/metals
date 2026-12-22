@@ -819,25 +819,27 @@ case class ScalaPresentationCompiler(
           compiler.PruneLateSourcesComponent.loadedFromSource.contains(
             sourceFile
           )
-      def isolatedEvidence(): String = {
-        val isolated = newCompiler()
-        try
-          new ScalaCallsiteSelectionProvider(
-            isolated,
-            params,
-            positions
-          ).evidenceJson()
-        finally isolated.askShutdown()
+      def select(current: MetalsGlobal, reload: Boolean): String = {
+        val provider =
+          new ScalaCallsiteSelectionProvider(current, params, positions)
+        provider.evidenceOrElse { body =>
+          if (reload) {
+            val isolated = newCompiler()
+            try Some(select(isolated, reload = false))
+            finally isolated.askShutdown()
+          } else {
+            MacroAnnotationRetry
+              .attempt(provider.compiler)(
+                body,
+                params,
+                positions,
+                options
+              )
+              .map(rows => provider.collectAndMatch(body, Some(rows)))
+          }
+        }
       }
-      val evidenceJson =
-        new ScalaCallsiteSelectionProvider(
-          compiler,
-          params,
-          positions
-        ).evidenceJson()
-      if (previouslyLoaded && evidenceJson.contains("\"COMPILER_ERROR\""))
-        isolatedEvidence()
-      else evidenceJson
+      select(compiler, previouslyLoaded)
     }(params.toQueryContext)
 
   /**

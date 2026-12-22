@@ -1,14 +1,16 @@
 package scala.meta.internal.pc
 
 import java.nio.charset.StandardCharsets
-import java.util.{IdentityHashMap, List => JList}
+import java.util.IdentityHashMap
+import java.util.{List => JList}
 
 import scala.collection.mutable
+import scala.reflect.internal.{Flags => gf}
+import scala.reflect.io.AbstractFile
+
 import scala.meta.internal.jdk.CollectionConverters._
 import scala.meta.internal.mtags.MD5
 import scala.meta.pc.VirtualFileParams
-import scala.reflect.internal.{Flags => gf}
-import scala.reflect.io.AbstractFile
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonNull
@@ -20,19 +22,66 @@ import org.eclipse.lsp4j.{Position => LspPosition}
  * Emits a bounded JSON document payload matching codehop.metals-callsite-selection.v1.
  */
 final class ScalaCallsiteSelectionProvider(
-    val compiler: MetalsGlobal,
+    global: MetalsGlobal,
+    params: VirtualFileParams,
+    positions: JList[LspPosition]
+) extends TypedCallsiteSelection[MetalsGlobal](global, params, positions) {
+  import compiler.{addCompilationUnit, semanticdbDiagnosticsOf, typeCheck}
+
+  override protected def symbolId(sym: compiler.Symbol): String =
+    compiler.semanticdbSymbol(sym)
+
+  def evidenceJson(): String = evidenceOrElse(_ => None)
+
+  private[pc] def evidenceOrElse(
+      onDiagnostics: compiler.Tree => Option[String]
+  ): String = {
+    params.checkCanceled()
+    if (code.getBytes(StandardCharsets.UTF_8).length > MaxSourceBytes) {
+      unavailableDocJson("UNAVAILABLE", "SOURCE_BOUND")
+    } else {
+      val unit = addCompilationUnit(code, uri, cursor = None, forceNew = false)
+      typeCheck(unit)
+      params.checkCanceled()
+      val compilerCode = unit.source.content.mkString
+      if (compilerCode != code && compilerCode != code + "\n") {
+        unavailableDocJson("UNAVAILABLE", "SOURCE_CHANGED")
+      } else if (
+        semanticdbDiagnosticsOf(unit).exists(
+          _.severity == scala.meta.internal.semanticdb.Diagnostic.Severity.ERROR
+        )
+      ) {
+        onDiagnostics(unit.body).getOrElse(
+          unavailableDocJson("DOCUMENT_DIAGNOSTICS", "COMPILER_ERROR")
+        )
+      } else {
+        collectAndMatch(unit.body, None)
+      }
+    }
+  }
+}
+
+private[pc] object TypedCallsiteSelection {
+  val MaxVisitedNodes = 100000
+}
+
+/** Both compilers must apply the same position, macro and callable checks. */
+private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
+    val compiler: G,
     params: VirtualFileParams,
     positions: JList[LspPosition]
 ) {
+  protected def symbolId(sym: compiler.Symbol): String
+
   import compiler.{stringToTermName => _, stringToTypeName => _, _}
 
-  private val MaxSourceBytes = 4 * 1024 * 1024
-  private val MaxVisitedNodes = 100000
+  protected final val MaxSourceBytes = 4 * 1024 * 1024
+  protected def acceptsPosition(pos: Position): Boolean = true
   private val MaxSupertypeChain = 32
 
-  private val code = params.text()
+  protected final val code: String = params.text()
   private val md5 = MD5.compute(code)
-  private val uri = params.uri().toString
+  protected final val uri: String = params.uri().toString
   private lazy val lineStarts: Array[Int] = (Vector(0) ++ code.indices.collect {
     case i if code.charAt(i) == '\n' => i + 1
   }).toArray
@@ -56,30 +105,54 @@ final class ScalaCallsiteSelectionProvider(
       val insertedApply: Boolean
   )
 
-  def evidenceJson(): String = {
-    params.checkCanceled()
-    if (code.getBytes(StandardCharsets.UTF_8).length > MaxSourceBytes) {
-      unavailableDocJson("UNAVAILABLE", "SOURCE_BOUND")
-    } else {
-      val unit = addCompilationUnit(code, uri, cursor = None, forceNew = false)
-      typeCheck(unit)
-      params.checkCanceled()
-      val compilerCode = unit.source.content.mkString
-      if (compilerCode != code && compilerCode != code + "\n") {
-        unavailableDocJson("UNAVAILABLE", "SOURCE_CHANGED")
-      } else if (
-        semanticdbDiagnosticsOf(unit).exists(
-          _.severity == scala.meta.internal.semanticdb.Diagnostic.Severity.ERROR
-        )
-      ) {
-        unavailableDocJson("DOCUMENT_DIAGNOSTICS", "COMPILER_ERROR")
-      } else {
-        collectAndMatch(unit.body)
-      }
+  // A single-buffer retry can miss a sibling source declaration. Publish
+  // only PC selections corroborated by the clean batch tree, including the
+  // full receiver, artifact, overload, invocation and callee token. Keep
+  // the PC expression range. A focused batch Apply may end at the
+  // selected name even when the PC retains the full argument list.
+  private[pc] final def collectAndMatch(
+      body: Tree,
+      confirmation: Option[JsonArray]
+  ): String = {
+    matchRows(body) match {
+      case None => unavailableDocJson("UNAVAILABLE", "DOCUMENT_FACT_BOUND")
+      case Some(rows) =>
+        confirmation.foreach { batch =>
+          positions.asScala.indices.foreach { i =>
+            val pcRow = rows.get(i).getAsJsonObject
+            val other = batch.get(i).getAsJsonObject
+            val selected = pcRow.get("selectedCallable")
+            val witness = other.get("selectedCallable")
+            if (
+              selected != witness ||
+              (!selected.isJsonNull && pcRow
+                .get("tokenRange") != other.get("tokenRange"))
+            ) {
+              rows.set(
+                i,
+                positionResultJson(
+                  positions.get(i),
+                  "UNAVAILABLE",
+                  Some("MACRO_ANNOTATION_SELECTION_MISMATCH"),
+                  None,
+                  None,
+                  None
+                )
+              )
+            }
+          }
+        }
+        val root = new JsonObject()
+        root.addProperty("uri", uri)
+        root.addProperty("md5", md5)
+        root.addProperty("status", "AVAILABLE")
+        root.add("reason", JsonNull.INSTANCE)
+        root.add("results", rows)
+        root.toString
     }
   }
 
-  private def collectAndMatch(body: Tree): String = {
+  protected final def matchRows(body: Tree): Option[JsonArray] = {
     val candidates = mutable.ArrayBuffer.empty[CallCandidate]
     val macros = mutable.ArrayBuffer.empty[MacroSpan]
     val handled = new IdentityHashMap[Tree, java.lang.Boolean]()
@@ -107,7 +180,7 @@ final class ScalaCallsiteSelectionProvider(
         params.checkCanceled()
         if (boundExceeded || tree == null || tree == EmptyTree) return
         visited += 1
-        if (visited > MaxVisitedNodes) {
+        if (visited > TypedCallsiteSelection.MaxVisitedNodes) {
           boundExceeded = true
           return
         }
@@ -423,20 +496,13 @@ final class ScalaCallsiteSelectionProvider(
 
     collect.traverse(body)
 
-    if (boundExceeded) {
-      unavailableDocJson("UNAVAILABLE", "DOCUMENT_FACT_BOUND")
-    } else {
-      val root = new JsonObject()
-      root.addProperty("uri", uri)
-      root.addProperty("md5", md5)
-      root.addProperty("status", "AVAILABLE")
-      root.add("reason", JsonNull.INSTANCE)
+    if (boundExceeded) None
+    else {
       val results = new JsonArray()
       positions.asScala.foreach { reqPos =>
         results.add(matchPosition(reqPos, candidates, macros))
       }
-      root.add("results", results)
-      root.toString
+      Some(results)
     }
   }
 
@@ -1150,9 +1216,9 @@ final class ScalaCallsiteSelectionProvider(
     else
       try {
         val target = if (sym.isModuleClass) sym.sourceModule else sym
-        val res = semanticdbSymbol(target)
+        val res = symbolId(target)
         if (res != null && res.nonEmpty) res
-        else Option(semanticdbSymbol(sym)).getOrElse("")
+        else Option(symbolId(sym)).getOrElse("")
       } catch {
         case _: Throwable => ""
       }
@@ -1189,7 +1255,9 @@ final class ScalaCallsiteSelectionProvider(
 
   private def spanOf(pos: Position): Option[(Int, Int)] =
     if (
-      pos == null || !pos.isRange || pos.start < 0 || pos.end > code.length || pos.start >= pos.end
+      pos == null || !pos.isRange || !acceptsPosition(
+        pos
+      ) || pos.start < 0 || pos.end > code.length || pos.start >= pos.end
     ) None
     else Some((pos.start, pos.end))
 
@@ -1198,7 +1266,11 @@ final class ScalaCallsiteSelectionProvider(
 
   private def explicitSelectNameSpan(sel: Select): Option[(Int, Int)] = {
     val pos = sel.pos
-    if (pos == null || !pos.isRange || pos.point < 0 || pos.point >= code.length) None
+    if (
+      pos == null || !pos.isRange || !acceptsPosition(
+        pos
+      ) || pos.point < 0 || pos.point >= code.length
+    ) None
     else {
       val p = pos.point
       val decoded = sel.name.decodedName.toString
@@ -1306,7 +1378,10 @@ final class ScalaCallsiteSelectionProvider(
     obj
   }
 
-  private def unavailableDocJson(status: String, reason: String): String = {
+  protected final def unavailableDocJson(
+      status: String,
+      reason: String
+  ): String = {
     val root = new JsonObject()
     root.addProperty("uri", uri)
     root.addProperty("md5", md5)
