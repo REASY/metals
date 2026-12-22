@@ -1072,7 +1072,9 @@ class WorkspaceLspService(
         val targetId = new ch.epfl.scala.bsp4j.BuildTargetIdentifier(
           params.buildTargetId
         )
-        folderServices.find(_.buildTargets.scalaTarget(targetId).nonEmpty) match {
+        folderServices.find(
+          _.buildTargets.scalaTarget(targetId).nonEmpty
+        ) match {
           case None =>
             CompletableFuture.completedFuture(
               ScalaCallsiteSelectionEvidence.failure(

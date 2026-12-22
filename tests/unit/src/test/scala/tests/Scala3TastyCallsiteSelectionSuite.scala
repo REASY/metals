@@ -68,7 +68,10 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       ) ++ sources.map(_.toAbsolutePath.normalize().toString)
       val reporter = processMethod.invoke(null, args)
       val hasErrors =
-        reporter.getClass.getMethod("hasErrors").invoke(reporter).asInstanceOf[Boolean]
+        reporter.getClass
+          .getMethod("hasErrors")
+          .invoke(reporter)
+          .asInstanceOf[Boolean]
       assert(!hasErrors, s"Scala 3 compilation failed for $sources")
     } finally {
       Thread.currentThread().setContextClassLoader(prevCl)
@@ -265,7 +268,11 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       posOfToken(useSource, "\"abc\".r", "r"),
       posOfToken(useSource, "List(1, 2).mkString", "mkString"),
       posOfToken(useSource, "Lib.prop", "prop"),
-      posOfToken(useSource, "ch.map(java.nio.channels.FileChannel.MapMode.READ_ONLY", "map"),
+      posOfToken(
+        useSource,
+        "ch.map(java.nio.channels.FileChannel.MapMode.READ_ONLY",
+        "map",
+      ),
       posOfToken(useSource, "Lib.acceptNested(", "acceptNested"),
       posOfToken(useSource, "wsObj.workspace", "workspace"),
       posOfToken(useSource, "jarObj.label", "label"),
@@ -285,7 +292,8 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
 
     val provider = new Scala3TastySelectionProvider(AbsolutePath(wsDir))
     try {
-      val cpEntries = (Seq(outDir, upstreamOutDir, depJar) ++ compilerJars).map(_.toString)
+      val cpEntries =
+        (Seq(outDir, upstreamOutDir, depJar) ++ compilerJars).map(_.toString)
       val scalacOpts = List("-deprecation", "-Xfatal-warnings")
       val docRes = Await.result(
         provider.inspectDocument(
@@ -702,7 +710,8 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
 
   private def runScala3BatchAndIsolationCheck(scalaVersion: String): Unit = {
     val gson = new Gson()
-    val tmpRoot = Files.createTempDirectory(s"metals-tasty-batch-$scalaVersion-")
+    val tmpRoot =
+      Files.createTempDirectory(s"metals-tasty-batch-$scalaVersion-")
     val wsDir = tmpRoot.resolve("ws")
     val srcDir = wsDir.resolve("src/main/scala/batch")
     val outDir = tmpRoot.resolve("classes")
@@ -962,7 +971,9 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
         assertEquals(
           gson.toJson(batchResults(i)),
           gson.toJson(singleResults(i)),
-          clues(s"Mismatch for doc $i (${batchInputs(i).docReq.uri}) on Scala $scalaVersion"),
+          clues(
+            s"Mismatch for doc $i (${batchInputs(i).docReq.uri}) on Scala $scalaVersion"
+          ),
         )
       }
       assertEquals(batchResults(0).status, "AVAILABLE")
@@ -974,13 +985,19 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       val alphaPosRes = batchResults(0).results.asScala.toSeq
       assertEquals(alphaPosRes(2).selectedCallable.isSyntheticApply, true)
       assertEquals(alphaPosRes(4).status, "AVAILABLE", clues(alphaPosRes(4)))
-      assertEquals(alphaPosRes(4).selectedCallable.isConstructor, true) // 'new AlphaBox("abc")' at AlphaBox
+      assertEquals(
+        alphaPosRes(4).selectedCallable.isConstructor,
+        true,
+      ) // 'new AlphaBox("abc")' at AlphaBox
       assertEquals(
         alphaPosRes(4).selectedCallable.erasedJvmDescriptor,
         "(Ljava/lang/String;)V",
       )
       assertEquals(alphaPosRes(5).status, "AVAILABLE", clues(alphaPosRes(5)))
-      assertEquals(alphaPosRes(5).selectedCallable.isConstructor, true) // universal apply 'AlphaBox(42)'
+      assertEquals(
+        alphaPosRes(5).selectedCallable.isConstructor,
+        true,
+      ) // universal apply 'AlphaBox(42)'
       assertEquals(alphaPosRes(5).selectedCallable.erasedJvmDescriptor, "(I)V")
       assertNotEquals(
         alphaPosRes(4).selectedCallable.semanticdbSymbol,
@@ -993,7 +1010,10 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       assertEquals(alphaPosRes(11).reason, "NO_CALLSITE_AT_POSITION")
 
       val betaPosRes = batchResults(2).results.asScala.toSeq
-      assertEquals(betaPosRes(0).selectedCallable.binaryOwner, "batch/AlphaHelper$")
+      assertEquals(
+        betaPosRes(0).selectedCallable.binaryOwner,
+        "batch/AlphaHelper$",
+      )
       assertEquals(betaPosRes(1).selectedCallable.isConstructor, true)
       assertEquals(betaPosRes(2).selectedCallable.memberName, "id")
       assertEquals(betaPosRes(3).selectedCallable.memberName, "mkString")
@@ -1017,20 +1037,30 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       assertEquals(betaPosRes(12).status, "AVAILABLE", clues(betaPosRes(12)))
       assertEquals(betaPosRes(12).selectedCallable.memberName, "apply")
       assertEquals(betaPosRes(12).selectedCallable.isSyntheticApply, true)
-      assertEquals(betaPosRes(12).selectedCallable.binaryOwner, "batch/BetaHelper$Box$")
+      assertEquals(
+        betaPosRes(12).selectedCallable.binaryOwner,
+        "batch/BetaHelper$Box$",
+      )
       assertEquals(betaPosRes(13).status, "AVAILABLE", clues(betaPosRes(13)))
       assertEquals(betaPosRes(13).selectedCallable.memberName, "apply")
       assertEquals(betaPosRes(13).selectedCallable.isSyntheticApply, true)
-      assertEquals(betaPosRes(13).selectedCallable.binaryOwner, "scala/Function1")
+      assertEquals(
+        betaPosRes(13).selectedCallable.binaryOwner,
+        "scala/Function1",
+      )
       assertEquals(betaPosRes(14).status, "AVAILABLE", clues(betaPosRes(14)))
       assertEquals(betaPosRes(14).selectedCallable.memberName, "apply")
       assertEquals(betaPosRes(14).selectedCallable.isSyntheticApply, true)
-      assertEquals(betaPosRes(14).selectedCallable.binaryOwner, "scala/Function1")
+      assertEquals(
+        betaPosRes(14).selectedCallable.binaryOwner,
+        "scala/Function1",
+      )
 
       // 2. Position-filtering parity: each single-position query matches full-doc query bit-for-bit
       alphaPositions.zipWithIndex.foreach { case (pos, posIdx) =>
         val singlePosIn = alphaIn.copy(
-          docReq = alphaIn.docReq.copy(positions = ju.Collections.singletonList(pos))
+          docReq =
+            alphaIn.docReq.copy(positions = ju.Collections.singletonList(pos))
         )
         val filteredBatchRes = Await.result(
           provider.inspectBatch(
@@ -1054,7 +1084,9 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
         assertEquals(
           gson.toJson(filteredBatchRes.head.results.get(0)),
           gson.toJson(alphaPosRes(posIdx)),
-          clues(s"Position-filtered mismatch at index $posIdx ($pos) on Scala $scalaVersion"),
+          clues(
+            s"Position-filtered mismatch at index $posIdx ($pos) on Scala $scalaVersion"
+          ),
         )
       }
 
@@ -1107,12 +1139,20 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
         60.seconds,
       )
       assertEquals(isolatedRes.size, 3)
-      assertEquals(isolatedRes(0).status, "AVAILABLE", clues(isolatedRes(0).reason))
+      assertEquals(
+        isolatedRes(0).status,
+        "AVAILABLE",
+        clues(isolatedRes(0).reason),
+      )
       assertEquals(gson.toJson(isolatedRes(0)), gson.toJson(singleResults(0)))
       assertEquals(isolatedRes(1).status, "UNAVAILABLE")
       assert(isolatedRes(1).reason != null && isolatedRes(1).reason.nonEmpty)
       assertEquals(isolatedRes(1).compilerProduct, null)
-      assertEquals(isolatedRes(2).status, "AVAILABLE", clues(isolatedRes(2).reason))
+      assertEquals(
+        isolatedRes(2).status,
+        "AVAILABLE",
+        clues(isolatedRes(2).reason),
+      )
       assertEquals(gson.toJson(isolatedRes(2)), gson.toJson(singleResults(2)))
 
       // 5. Direct bridge inspectBatch tests:
@@ -1640,13 +1680,19 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       assertEquals(subRow.memberName, "baseMethod")
       assertEquals(subRow.receiver.ownerSymbol, "demo3/Sub#")
       assertEquals(subRow.receiver.relationshipKind, "SUBTYPE")
-      assertEquals(subRow.receiver.supertypeChain.asScala.toList, List("demo3/Sub#", "demo3/Base#"))
+      assertEquals(
+        subRow.receiver.supertypeChain.asScala.toList,
+        List("demo3/Sub#", "demo3/Base#"),
+      )
 
       val interBase = doc.results.get(2).selectedCallable
       assertEquals(interBase.memberName, "baseMethod")
       assertEquals(interBase.receiver.ownerSymbol, "demo3/Sub#")
       assertEquals(interBase.receiver.relationshipKind, "SUBTYPE")
-      assertEquals(interBase.receiver.supertypeChain.asScala.toList, List("demo3/Sub#", "demo3/Base#"))
+      assertEquals(
+        interBase.receiver.supertypeChain.asScala.toList,
+        List("demo3/Sub#", "demo3/Base#"),
+      )
 
       val interOther = doc.results.get(3).selectedCallable
       assertEquals(interOther.memberName, "otherMethod")

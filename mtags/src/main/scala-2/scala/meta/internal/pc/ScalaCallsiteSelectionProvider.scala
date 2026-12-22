@@ -195,7 +195,13 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
               calleeTokenSpanOf(expandee).orElse(exprSpan)
             (tokSpan, exprSpan) match {
               case (Some((ts, te)), Some((es, ee))) =>
-                macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_EXPANSION")
+                macros += new MacroSpan(
+                  ts,
+                  te,
+                  es,
+                  ee,
+                  "SCALA2_MACRO_EXPANSION"
+                )
                 // Still visit explicit source arguments of expandee that lie outside tokSpan.
                 traverseExpandeeArgs(expandee, ts, te)
               case _ => ()
@@ -219,7 +225,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
                 val sym = sel.symbol
                 val tokSpan = spanOf(tpt.pos).orElse(spanOf(n.pos))
                 val exprSpan = visibleExprSpan(app, sel)
-                val allocStart = spanOf(n.pos).map(_._1).getOrElse(tokSpan.map(_._1).getOrElse(-1))
+                val allocStart = spanOf(n.pos)
+                  .map(_._1)
+                  .getOrElse(tokSpan.map(_._1).getOrElse(-1))
                 (tokSpan, exprSpan) match {
                   case (Some((ts, te)), Some((es, ee))) =>
                     candidates += new CallCandidate(
@@ -251,7 +259,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
                 val insertedApply = isApplyName && explicitNameSpan.isEmpty
                 val qualIsOrdinaryDef =
                   insertedApply && isOrdinaryMethodDef(unwrapQualSymbol(qual))
-                if (!isSyntheticDefaultArgGetter(sym, sel) && !qualIsOrdinaryDef) {
+                if (
+                  !isSyntheticDefaultArgGetter(sym, sel) && !qualIsOrdinaryDef
+                ) {
                   val tokSpan =
                     if (insertedApply) qualifierTokenSpan(qual)
                     else explicitNameSpan.orElse(spanOf(sel.pos))
@@ -262,7 +272,13 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
                   (tokSpan, exprSpan) match {
                     case (Some((ts, te)), Some((es, ee))) =>
                       if (sym.isMacro) {
-                        macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
+                        macros += new MacroSpan(
+                          ts,
+                          te,
+                          es,
+                          ee,
+                          "SCALA2_MACRO_CALL"
+                        )
                       } else {
                         candidates += new CallCandidate(
                           ts,
@@ -292,7 +308,13 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
                   (tokSpan, exprSpan) match {
                     case (Some((ts, te)), Some((es, ee))) =>
                       if (sym.isMacro) {
-                        macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
+                        macros += new MacroSpan(
+                          ts,
+                          te,
+                          es,
+                          ee,
+                          "SCALA2_MACRO_CALL"
+                        )
                       } else {
                         candidates += new CallCandidate(
                           ts,
@@ -324,12 +346,19 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
                 markHandled(sel)
                 val sym = sel.symbol
                 if (!isSyntheticDefaultArgGetter(sym, sel)) {
-                  val tokSpan = explicitSelectNameSpan(sel).orElse(spanOf(sel.pos))
+                  val tokSpan =
+                    explicitSelectNameSpan(sel).orElse(spanOf(sel.pos))
                   val exprSpan = spanOf(ta.pos).orElse(spanOf(sel.pos))
                   (tokSpan, exprSpan) match {
                     case (Some((ts, te)), Some((es, ee))) =>
                       if (sym.isMacro) {
-                        macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
+                        macros += new MacroSpan(
+                          ts,
+                          te,
+                          es,
+                          ee,
+                          "SCALA2_MACRO_CALL"
+                        )
                       } else {
                         candidates += new CallCandidate(
                           ts,
@@ -359,7 +388,13 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
                   (tokSpan, exprSpan) match {
                     case (Some((ts, te)), Some((es, ee))) =>
                       if (sym.isMacro) {
-                        macros += new MacroSpan(ts, te, es, ee, "SCALA2_MACRO_CALL")
+                        macros += new MacroSpan(
+                          ts,
+                          te,
+                          es,
+                          ee,
+                          "SCALA2_MACRO_CALL"
+                        )
                       } else {
                         candidates += new CallCandidate(
                           ts,
@@ -522,11 +557,12 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
           selected = None
         )
       case Some(offset) =>
-        val tokenMacros = macros.filter(m =>
-          offset >= m.tokenStart && offset < m.tokenEnd
-        )
+        val tokenMacros =
+          macros.filter(m => offset >= m.tokenStart && offset < m.tokenEnd)
         if (tokenMacros.nonEmpty) {
-          val best = tokenMacros.minBy(m => (m.tokenEnd - m.tokenStart, m.exprEnd - m.exprStart))
+          val best = tokenMacros.minBy(m =>
+            (m.tokenEnd - m.tokenStart, m.exprEnd - m.exprStart)
+          )
           positionResultJson(
             reqPos,
             status = "MACRO_EXPANDED",
@@ -541,8 +577,11 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
               (c.allocStart >= 0 && offset >= c.allocStart && offset < c.tokenEnd)
           )
           if (exactTokenMatches.nonEmpty) {
-            val minWidth = exactTokenMatches.map(c => c.tokenEnd - c.tokenStart).min
-            val narrowest = exactTokenMatches.filter(c => (c.tokenEnd - c.tokenStart) == minWidth)
+            val minWidth =
+              exactTokenMatches.map(c => c.tokenEnd - c.tokenStart).min
+            val narrowest = exactTokenMatches.filter(c =>
+              (c.tokenEnd - c.tokenStart) == minWidth
+            )
             val deduped = mutable.LinkedHashMap.empty[String, CallCandidate]
             narrowest.foreach { c =>
               val key = safeSemanticdbSymbol(c.symbol)
@@ -555,8 +594,10 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
                 reqPos,
                 status = "UNAVAILABLE",
                 reason = Some("SYMBOL_UNAVAILABLE"),
-                tokenRange = Some((narrowest.head.tokenStart, narrowest.head.tokenEnd)),
-                exprRange = Some((narrowest.head.exprStart, narrowest.head.exprEnd)),
+                tokenRange =
+                  Some((narrowest.head.tokenStart, narrowest.head.tokenEnd)),
+                exprRange =
+                  Some((narrowest.head.exprStart, narrowest.head.exprEnd)),
                 selected = None
               )
             } else if (deduped.size > 1) {
@@ -582,9 +623,8 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
               )
             }
           } else {
-            val enclosingMacros = macros.filter(m =>
-              offset >= m.exprStart && offset < m.exprEnd
-            )
+            val enclosingMacros =
+              macros.filter(m => offset >= m.exprStart && offset < m.exprEnd)
             if (enclosingMacros.nonEmpty) {
               val best = enclosingMacros.minBy(m => m.exprEnd - m.exprStart)
               positionResultJson(
@@ -691,14 +731,19 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     obj
   }
 
-  private def firstAssociatedFile(sym: Symbol, owner: Symbol): Option[AbstractFile] = {
+  private def firstAssociatedFile(
+      sym: Symbol,
+      owner: Symbol
+  ): Option[AbstractFile] = {
     val candidates = List(
       sym.associatedFile,
       owner.associatedFile,
       if (owner.isModuleClass) owner.sourceModule.associatedFile else null,
       sym.enclosingTopLevelClass.associatedFile
     )
-    candidates.find(af => af != null && af != scala.reflect.io.NoAbstractFile && af.path != null && af.path.nonEmpty)
+    candidates.find(af =>
+      af != null && af != scala.reflect.io.NoAbstractFile && af.path != null && af.path.nonEmpty
+    )
   }
 
   private def classifyAbstractFile(
@@ -737,7 +782,8 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     if (
       configuredRelease.nonEmpty &&
       af.isInstanceOf[scala.reflect.io.PlainNioFile] &&
-      (try af.file == null catch { case _: Throwable => true })
+      (try af.file == null
+      catch { case _: Throwable => true })
     ) {
       extractCtSymPathModuleEntry(rawPath, configuredRelease) match {
         case Some((mod, entry)) =>
@@ -750,7 +796,10 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     af.underlyingSource match {
       case Some(src) if src.path != null && src.path.endsWith(".jar") =>
         val container =
-          Option(src.file).map(_.getAbsolutePath).getOrElse(src.path).replace('\\', '/')
+          Option(src.file)
+            .map(_.getAbsolutePath)
+            .getOrElse(src.path)
+            .replace('\\', '/')
         val entry = extractJarEntryPath(rawPath, container)
         val kind =
           if (isBootclasspathJar(container)) "BOOTCLASSPATH_OR_JDK"
@@ -764,7 +813,8 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     val jarParenIdx = rawPath.indexOf(".jar(")
     if (jarParenIdx > 0 && rawPath.endsWith(")")) {
       val container = rawPath.substring(0, jarParenIdx + 4)
-      val entry = rawPath.substring(jarParenIdx + 5, rawPath.length - 1).stripPrefix("/")
+      val entry =
+        rawPath.substring(jarParenIdx + 5, rawPath.length - 1).stripPrefix("/")
       val kind =
         if (isBootclasspathJar(container)) "BOOTCLASSPATH_OR_JDK"
         else if (entry.endsWith(".sjsir")) "SCALAJS_IR"
@@ -775,7 +825,10 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     val jarBangIdx = rawPath.indexOf(".jar!/")
     if (jarBangIdx > 0) {
       val container =
-        rawPath.substring(0, jarBangIdx + 4).stripPrefix("jar:file:").stripPrefix("file:")
+        rawPath
+          .substring(0, jarBangIdx + 4)
+          .stripPrefix("jar:file:")
+          .stripPrefix("file:")
       val entry = rawPath.substring(jarBangIdx + 6).stripPrefix("/")
       val kind =
         if (isBootclasspathJar(container)) "BOOTCLASSPATH_OR_JDK"
@@ -785,7 +838,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     }
 
     val absPath =
-      Option(af.file).map(_.getAbsolutePath.replace('\\', '/')).getOrElse(rawPath)
+      Option(af.file)
+        .map(_.getAbsolutePath.replace('\\', '/'))
+        .getOrElse(rawPath)
     if (absPath.endsWith(".scala") || absPath.endsWith(".java")) {
       ("WORKSPACE_FILE", None, Some(absPath), None)
     } else if (absPath.endsWith(".class") || absPath.endsWith(".tasty")) {
@@ -800,7 +855,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
   private def extractNioUri(af: AbstractFile): Option[String] = {
     try {
       val m = af.getClass.getMethod("nioPath")
-      Option(m.invoke(af)).collect { case p: java.nio.file.Path => p.toUri.toString }
+      Option(m.invoke(af)).collect { case p: java.nio.file.Path =>
+        p.toUri.toString
+      }
     } catch {
       case _: Throwable => None
     }
@@ -809,7 +866,8 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
   private def ctSymReleaseCode(release: String): Option[Char] = {
     try {
       val n = release.trim.toInt
-      if (n >= 7 && n <= 35) Some(Character.toUpperCase(Character.forDigit(n, 36)))
+      if (n >= 7 && n <= 35)
+        Some(Character.toUpperCase(Character.forDigit(n, 36)))
       else None
     } catch {
       case _: NumberFormatException => None
@@ -839,7 +897,8 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     val releaseCodes = normalized.substring(0, firstSlash)
     if (
       releaseCodes.isEmpty ||
-      !releaseCodes.forall(ch => (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'))
+      !releaseCodes
+        .forall(ch => (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z'))
     ) return None
     expectedRelease.foreach { rel =>
       ctSymReleaseCode(rel) match {
@@ -872,12 +931,20 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     } else None
   }
 
-  private def extractJarEntryPath(rawPath: String, container: String): String = {
+  private def extractJarEntryPath(
+      rawPath: String,
+      container: String
+  ): String = {
     val jarParenIdx = rawPath.indexOf(".jar(")
     if (jarParenIdx > 0 && rawPath.endsWith(")")) {
       rawPath.substring(jarParenIdx + 5, rawPath.length - 1).stripPrefix("/")
     } else if (rawPath.startsWith(container)) {
-      rawPath.stripPrefix(container).stripPrefix("!").stripPrefix("/").stripPrefix("(").stripSuffix(")")
+      rawPath
+        .stripPrefix(container)
+        .stripPrefix("!")
+        .stripPrefix("/")
+        .stripPrefix("(")
+        .stripSuffix(")")
     } else {
       rawPath.stripPrefix("/")
     }
@@ -889,7 +956,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
 
   private def normalizeOwnerSymbol(sym: Symbol): Symbol = {
     val mod = if (sym.isModule) sym.moduleClass else sym
-    if (mod.isModuleClass && mod.isJavaDefined && mod.companionClass != NoSymbol)
+    if (
+      mod.isModuleClass && mod.isJavaDefined && mod.companionClass != NoSymbol
+    )
       mod.companionClass
     else mod
   }
@@ -906,20 +975,28 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
       case RefinedType(parents, _) =>
         val parentSyms = parents.flatMap { p =>
           val sym = extractConcreteReceiverSymbol(p, targetOwner, visited)
-          if (sym != null && sym != NoSymbol && !sym.isRefinementClass) Some(sym)
+          if (sym != null && sym != NoSymbol && !sym.isRefinementClass)
+            Some(sym)
           else None
         }
         parentSyms
           .find(s => sameOwner(normalizeOwnerSymbol(s), targetOwner))
-          .orElse(parentSyms.find(s => normalizeOwnerSymbol(s).isSubClass(targetOwner)))
+          .orElse(
+            parentSyms.find(s =>
+              normalizeOwnerSymbol(s).isSubClass(targetOwner)
+            )
+          )
           .orElse(parentSyms.headOption)
           .getOrElse(NoSymbol)
       case _ =>
         val sym = norm.typeSymbol
         if (sym == null || sym == NoSymbol || sym.isRefinementClass) NoSymbol
         else if (sym == definitions.RepeatedParamClass) definitions.SeqClass
-        else if (sym == definitions.JavaRepeatedParamClass) definitions.ArrayClass
-        else if (sym.isAbstractType || sym.isTypeParameter || sym.isTypeSkolem) {
+        else if (sym == definitions.JavaRepeatedParamClass)
+          definitions.ArrayClass
+        else if (
+          sym.isAbstractType || sym.isTypeParameter || sym.isTypeSkolem
+        ) {
           if (visited.contains(sym)) NoSymbol
           else {
             val hi =
@@ -980,7 +1057,15 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
       } else if (isCompanionPair(recvOwner, targetOwner)) {
         ("COMPANION_OBJECT", Nil)
       } else if (recvOwner.isSubClass(targetOwner)) {
-        ("SUBTYPE", computeSupertypeChain(recvOwner, targetOwner, recvOwnerSym, targetOwnerSym))
+        (
+          "SUBTYPE",
+          computeSupertypeChain(
+            recvOwner,
+            targetOwner,
+            recvOwnerSym,
+            targetOwnerSym
+          )
+        )
       } else if (recvOwnerSym.nonEmpty) {
         ("UNKNOWN", Nil)
       } else {
@@ -999,7 +1084,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
   private def sameOwner(a: Symbol, b: Symbol): Boolean = {
     val na = if (a.isModule) a.moduleClass else a
     val nb = if (b.isModule) b.moduleClass else b
-    na == nb || (safeSemanticdbSymbol(na).nonEmpty && safeSemanticdbSymbol(na) == safeSemanticdbSymbol(nb))
+    na == nb || (safeSemanticdbSymbol(na).nonEmpty && safeSemanticdbSymbol(
+      na
+    ) == safeSemanticdbSymbol(nb))
   }
 
   private def isCompanionPair(a: Symbol, b: Symbol): Boolean = {
@@ -1028,7 +1115,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
       if (path.size < MaxSupertypeChain) {
         val parents =
           try {
-            cur.info.parents.map(_.dealias.typeSymbol).filter(p => p != null && p != NoSymbol)
+            cur.info.parents
+              .map(_.dealias.typeSymbol)
+              .filter(p => p != null && p != NoSymbol)
           } catch {
             case _: Throwable => Nil
           }
@@ -1048,7 +1137,11 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
       val prefix = base.takeWhile(b => !sameOwner(b, targetOwner))
       (prefix :+ targetOwner).take(MaxSupertypeChain)
     }
-    val rendered = syms.map(safeSemanticdbSymbol).filter(_.nonEmpty).distinct.take(MaxSupertypeChain)
+    val rendered = syms
+      .map(safeSemanticdbSymbol)
+      .filter(_.nonEmpty)
+      .distinct
+      .take(MaxSupertypeChain)
     if (rendered.nonEmpty) rendered
     else List(recvOwnerSym, targetOwnerSym).filter(_.nonEmpty).distinct
   }
@@ -1070,7 +1163,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
         while (cur != null && cur != NoSymbol && guard < 64) {
           guard += 1
           if (cur.isPackageClass || cur.isPackage) {
-            if (!cur.isRoot && !cur.isEmptyPackageClass && !cur.isEmptyPackage) {
+            if (
+              !cur.isRoot && !cur.isEmptyPackageClass && !cur.isEmptyPackage
+            ) {
               pkgParts.prepend(cur.name.encodedName.toString)
             }
           } else if (cur.isClass || cur.isModuleClass || cur.isModule) {
@@ -1097,7 +1192,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
   private def erasedJvmDescriptor(sym: Symbol): Option[String] = {
     try {
       val tpe =
-        if (erasurePhase != null && erasurePhase != scala.reflect.internal.NoPhase)
+        if (
+          erasurePhase != null && erasurePhase != scala.reflect.internal.NoPhase
+        )
           enteringErasure(sym.tpe)
         else sym.tpe
       val (paramTypes, retType) = flattenMethodType(tpe)
@@ -1149,12 +1246,19 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
       return "Lscala/Function0;"
     }
     if (rawSym == definitions.RepeatedParamClass) {
-      val seqName = jvmInternalName(definitions.SeqClass).getOrElse("scala/collection/immutable/Seq")
+      val seqName = jvmInternalName(definitions.SeqClass).getOrElse(
+        "scala/collection/immutable/Seq"
+      )
       return s"L$seqName;"
     }
     if (rawSym == definitions.JavaRepeatedParamClass) {
       val elem = tpe.typeArgs.headOption.getOrElse(definitions.ObjectTpe)
-      return "[" + jvmTypeDescriptor(elem, isReturn = false, depth + 1, inArray = true)
+      return "[" + jvmTypeDescriptor(
+        elem,
+        isReturn = false,
+        depth + 1,
+        inArray = true
+      )
     }
 
     val dealias = tpe.dealiasWiden
@@ -1169,7 +1273,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     else if (sym == definitions.LongClass) "J"
     else if (sym == definitions.FloatClass) "F"
     else if (sym == definitions.DoubleClass) "D"
-    else if (sym == definitions.AnyClass || sym == definitions.AnyRefClass || sym == definitions.ObjectClass) {
+    else if (
+      sym == definitions.AnyClass || sym == definitions.AnyRefClass || sym == definitions.ObjectClass
+    ) {
       "Ljava/lang/Object;"
     } else if (sym == definitions.NothingClass) {
       "Lscala/runtime/Nothing$;"
@@ -1179,8 +1285,15 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
       dealias.typeArgs.headOption match {
         case Some(elem) =>
           val elemSym = elem.dealiasWiden.typeSymbol
-          if (elemSym.isTypeParameter || elemSym.isAbstractType) "Ljava/lang/Object;"
-          else "[" + jvmTypeDescriptor(elem, isReturn = false, depth + 1, inArray = true)
+          if (elemSym.isTypeParameter || elemSym.isAbstractType)
+            "Ljava/lang/Object;"
+          else
+            "[" + jvmTypeDescriptor(
+              elem,
+              isReturn = false,
+              depth + 1,
+              inArray = true
+            )
         case None => "[Ljava/lang/Object;"
       }
     } else if (sym.isTypeParameter || sym.isAbstractType) {
@@ -1190,7 +1303,9 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
     } else if (!inArray && sym.isDerivedValueClass) {
       sym.primaryConstructor.info.paramLists.headOption
         .flatMap(_.headOption)
-        .map(p => jvmTypeDescriptor(p.tpe, isReturn = false, depth + 1, inArray = false))
+        .map(p =>
+          jvmTypeDescriptor(p.tpe, isReturn = false, depth + 1, inArray = false)
+        )
         .getOrElse("Ljava/lang/Object;")
     } else {
       dealias match {
@@ -1200,7 +1315,14 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
             ps != definitions.AnyClass && ps != definitions.AnyRefClass && ps != definitions.ObjectClass
           }
           firstConcrete
-            .map(jvmTypeDescriptor(_, isReturn = false, depth + 1, inArray = inArray))
+            .map(
+              jvmTypeDescriptor(
+                _,
+                isReturn = false,
+                depth + 1,
+                inArray = inArray
+              )
+            )
             .getOrElse("Ljava/lang/Object;")
         case _ =>
           jvmInternalName(sym) match {
@@ -1309,7 +1431,8 @@ private[pc] abstract class TypedCallsiteSelection[G <: scala.tools.nsc.Global](
       case Apply(fun, _) => calleeTokenSpanOf(fun)
       case TypeApply(fun, _) => calleeTokenSpanOf(fun)
       case sel @ Select(New(tpt), _) => spanOf(tpt.pos).orElse(spanOf(sel.pos))
-      case sel: Select => explicitSelectNameSpan(sel).orElse(qualifierTokenSpan(sel.qualifier))
+      case sel: Select =>
+        explicitSelectNameSpan(sel).orElse(qualifierTokenSpan(sel.qualifier))
       case id: Ident => spanOf(id.pos)
       case _ => spanOf(tree.pos)
     }

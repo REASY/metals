@@ -2991,7 +2991,9 @@ class Compilers(
                     )
                   )
                 } else {
-                  Try(java.nio.file.Files.readAllBytes(path.toNIO)).toOption match {
+                  Try(
+                    java.nio.file.Files.readAllBytes(path.toNIO)
+                  ).toOption match {
                     case None =>
                       FailedDoc(
                         ScalaCallsiteSelectionEvidence.unavailableDocument(
@@ -3038,7 +3040,9 @@ class Compilers(
               val cpFuture: Future[List[String]] =
                 buildTargets
                   .targetClasspath(targetId, Promise[Unit]())
-                  .getOrElse(Future.successful(scalaTarget.classpath.getOrElse(Nil)))
+                  .getOrElse(
+                    Future.successful(scalaTarget.classpath.getOrElse(Nil))
+                  )
               cpFuture.flatMap { cpRaw =>
                 cancelToken.checkCanceled()
                 val rawClasspath =
@@ -3081,12 +3085,16 @@ class Compilers(
                     readyEntries += ((idx, rd))
                 }
 
-                val docsFuture: Future[Seq[ScalaCallsiteSelectionDocumentResult]] =
+                val docsFuture
+                    : Future[Seq[ScalaCallsiteSelectionDocumentResult]] =
                   if (readyEntries.isEmpty) {
                     Future.successful(resultsArray.toSeq)
                   } else {
                     val remainingMs =
-                      math.max(0L, (deadlineNanos - System.nanoTime()) / 1000000L)
+                      math.max(
+                        0L,
+                        (deadlineNanos - System.nanoTime()) / 1000000L,
+                      )
                     if (remainingMs <= 0L) {
                       readyEntries.foreach { case (idx, rd) =>
                         resultsArray(idx) =
@@ -3103,8 +3111,8 @@ class Compilers(
                       outputRootOpt match {
                         case None =>
                           readyEntries.foreach { case (idx, rd) =>
-                            resultsArray(idx) =
-                              ScalaCallsiteSelectionEvidence.unavailableDocument(
+                            resultsArray(idx) = ScalaCallsiteSelectionEvidence
+                              .unavailableDocument(
                                 rd.req,
                                 "PRODUCT_ABSENT",
                                 "OUTPUT_ROOT_UNAVAILABLE",
@@ -3115,10 +3123,12 @@ class Compilers(
                           Future.successful(resultsArray.toSeq)
                         case Some(outRoot) =>
                           val batchLimits = limits.copy(
-                            timeoutMs = math.min(
-                              limits.timeoutMs.toLong,
-                              remainingMs,
-                            ).toInt
+                            timeoutMs = math
+                              .min(
+                                limits.timeoutMs.toLong,
+                                remainingMs,
+                              )
+                              .toInt
                           )
                           val batchInputs = readyEntries.map { case (_, rd) =>
                             Scala3TastySelectionProvider.BatchDocumentInput(
@@ -3205,13 +3215,15 @@ class Compilers(
                 case Some(cpFuture) =>
                   cpFuture.flatMap { cpRaw =>
                     cancelToken.checkCanceled()
-                    val hasReadyDoc = checkedDocs.exists(_.isInstanceOf[ReadyDoc])
+                    val hasReadyDoc =
+                      checkedDocs.exists(_.isInstanceOf[ReadyDoc])
                     if (!hasReadyDoc) {
                       val docs = checkedDocs.collect { case FailedDoc(r) => r }
                       Future.successful(
                         ScalaCallsiteSelectionEvidence.bounded(
                           ScalaCallsiteSelectionResult(
-                            format = ScalaCallsiteSelectionEvidence.FormatVersion,
+                            format =
+                              ScalaCallsiteSelectionEvidence.FormatVersion,
                             buildTargetId = params.buildTargetId,
                             scalaVersion = scalaVersion,
                             platform = platform,
@@ -3240,8 +3252,7 @@ class Compilers(
                         .filter(_.nonEmpty)
                         .flatMap(d =>
                           Try(
-                            d.toAbsolutePath.toNIO
-                              .toAbsolutePath
+                            d.toAbsolutePath.toNIO.toAbsolutePath
                               .normalize()
                               .toString
                           ).toOption
@@ -3308,7 +3319,10 @@ class Compilers(
                             java.util.concurrent.TimeUnit.MILLISECONDS,
                           )
                           val pcOpt =
-                            try Option(lazyPc.awaitBuildTargetCompiler(initTimeout))
+                            try
+                              Option(
+                                lazyPc.awaitBuildTargetCompiler(initTimeout)
+                              )
                             catch {
                               case NonFatal(e) =>
                                 lazyPc.shutdown()
@@ -3344,9 +3358,16 @@ class Compilers(
                                   item match {
                                     case FailedDoc(res) =>
                                       Future.successful(acc :+ res)
-                                    case ReadyDoc(req, path, text, md5, sha256) =>
+                                    case ReadyDoc(
+                                          req,
+                                          path,
+                                          text,
+                                          md5,
+                                          sha256,
+                                        ) =>
                                       val remainingMs =
-                                        (deadlineNanos - System.nanoTime()) / 1000000L
+                                        (deadlineNanos - System
+                                          .nanoTime()) / 1000000L
                                       if (remainingMs <= 0L) {
                                         Future.successful(
                                           acc :+ ScalaCallsiteSelectionEvidence

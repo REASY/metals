@@ -216,7 +216,9 @@ object ScalaCallsiteSelectionEvidence {
         (norm.contains("/bloop/semanticdb/com.sourcegraph.semanticdb-javac.") ||
           norm.contains("/com/sourcegraph/semanticdb-javac/"))) ||
       (fileName.startsWith("semanticdb-scalac_") && fileName.endsWith(".jar") &&
-        (norm.contains("/bloop/semanticdb/") || norm.contains("/org/scalameta/semanticdb-scalac_")))
+        (norm.contains("/bloop/semanticdb/") || norm.contains(
+          "/org/scalameta/semanticdb-scalac_"
+        )))
     }
   }
 
@@ -274,7 +276,9 @@ object ScalaCallsiteSelectionEvidence {
     sb.toString
   }
 
-  def validate(params: ScalaCallsiteSelectionParams): Either[String, EffectiveLimits] = {
+  def validate(
+      params: ScalaCallsiteSelectionParams
+  ): Either[String, EffectiveLimits] = {
     if (params == null) return Left("NULL_PARAMS")
     if (params.format != FormatVersion) return Left("UNSUPPORTED_FORMAT")
     if (
@@ -526,7 +530,9 @@ object ScalaCallsiteSelectionEvidence {
     val exprRange = optObject(obj, "expressionRange").map(parseRange).orNull
     val selected =
       optObject(obj, "selectedCallable")
-        .map(parseSelectedCallable(_, workspaceRoot, workspaceClassDirs, platform))
+        .map(
+          parseSelectedCallable(_, workspaceRoot, workspaceClassDirs, platform)
+        )
         .orNull
     ScalaCallsiteSelectionPositionResult(
       requestPosition = reqPos,
@@ -627,14 +633,17 @@ object ScalaCallsiteSelectionEvidence {
     ScalaCallsiteReceiverEvidence(
       ownerSymbol = optString(obj, "ownerSymbol").getOrElse(""),
       binaryOwner = optString(obj, "binaryOwner").orNull,
-      relationshipKind = optString(obj, "relationshipKind").getOrElse("UNKNOWN"),
+      relationshipKind =
+        optString(obj, "relationshipKind").getOrElse("UNKNOWN"),
       supertypeChain = chain,
     )
   }
 
   private def parseRange(obj: JsonObject): l.Range =
     new l.Range(
-      optObject(obj, "start").map(parsePosition).getOrElse(new l.Position(0, 0)),
+      optObject(obj, "start")
+        .map(parsePosition)
+        .getOrElse(new l.Position(0, 0)),
       optObject(obj, "end").map(parsePosition).getOrElse(new l.Position(0, 0)),
     )
 

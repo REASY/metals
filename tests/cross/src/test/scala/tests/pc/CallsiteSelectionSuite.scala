@@ -121,14 +121,24 @@ class CallsiteSelectionSuite extends BasePCSuite {
 
     def callableAt(i: Int): JsonObject = {
       val item = results.get(i).getAsJsonObject
-      assertEquals(item.get("status").getAsString, "AVAILABLE", clues(item.toString))
+      assertEquals(
+        item.get("status").getAsString,
+        "AVAILABLE",
+        clues(item.toString)
+      )
       item.getAsJsonObject("selectedCallable")
     }
 
     // 0: sb.append(1)
     val sbInt = callableAt(0)
-    assertEquals(sbInt.get("ownerSymbol").getAsString, "java/lang/StringBuilder#")
-    assertEquals(sbInt.get("binaryOwner").getAsString, "java/lang/StringBuilder")
+    assertEquals(
+      sbInt.get("ownerSymbol").getAsString,
+      "java/lang/StringBuilder#"
+    )
+    assertEquals(
+      sbInt.get("binaryOwner").getAsString,
+      "java/lang/StringBuilder"
+    )
     assertEquals(sbInt.get("memberName").getAsString, "append")
     assertEquals(
       sbInt.get("erasedJvmDescriptor").getAsString,
@@ -247,9 +257,17 @@ class CallsiteSelectionSuite extends BasePCSuite {
         |""".stripMargin
     val pos = posOfToken(callerSource, "reify(1 + 2)", "reify")
     val root = inspect(callerSource, List(pos))
-    assertEquals(root.get("status").getAsString, "AVAILABLE", clues(root.toString))
+    assertEquals(
+      root.get("status").getAsString,
+      "AVAILABLE",
+      clues(root.toString)
+    )
     val item = root.getAsJsonArray("results").get(0).getAsJsonObject
-    assertEquals(item.get("status").getAsString, "MACRO_EXPANDED", clues(item.toString))
+    assertEquals(
+      item.get("status").getAsString,
+      "MACRO_EXPANDED",
+      clues(item.toString)
+    )
     assert(item.get("selectedCallable").isJsonNull)
   }
 
@@ -292,7 +310,11 @@ class CallsiteSelectionSuite extends BasePCSuite {
     )
 
     val root = inspect(source, positions)
-    assertEquals(root.get("status").getAsString, "AVAILABLE", clues(root.toString))
+    assertEquals(
+      root.get("status").getAsString,
+      "AVAILABLE",
+      clues(root.toString)
+    )
     val results = root.getAsJsonArray("results")
     assertEquals(results.size(), positions.size)
 
@@ -306,7 +328,8 @@ class CallsiteSelectionSuite extends BasePCSuite {
     assertEquals(cmp.get("isOwnerObject").getAsBoolean, false)
     assertEquals(cmp.get("isJavaDefined").getAsBoolean, true)
 
-    val mapEntry = results.get(1).getAsJsonObject.getAsJsonObject("selectedCallable")
+    val mapEntry =
+      results.get(1).getAsJsonObject.getAsJsonObject("selectedCallable")
     assertEquals(mapEntry.get("ownerSymbol").getAsString, "java/util/Map#")
     assertEquals(mapEntry.get("binaryOwner").getAsString, "java/util/Map")
     assertEquals(mapEntry.get("isStatic").getAsBoolean, true)
@@ -315,13 +338,19 @@ class CallsiteSelectionSuite extends BasePCSuite {
     assertEquals(mapEntry.get("isOwnerObject").getAsBoolean, false)
 
     // P1-3: Value class scalar vs Array[ValueClass] vs Array[Int]
-    val takeOne = results.get(2).getAsJsonObject.getAsJsonObject("selectedCallable")
+    val takeOne =
+      results.get(2).getAsJsonObject.getAsJsonObject("selectedCallable")
     assertEquals(takeOne.get("erasedJvmDescriptor").getAsString, "(I)I")
 
-    val takeArr = results.get(3).getAsJsonObject.getAsJsonObject("selectedCallable")
-    assertEquals(takeArr.get("erasedJvmDescriptor").getAsString, "([Lpilot/Meter;)I")
+    val takeArr =
+      results.get(3).getAsJsonObject.getAsJsonObject("selectedCallable")
+    assertEquals(
+      takeArr.get("erasedJvmDescriptor").getAsString,
+      "([Lpilot/Meter;)I"
+    )
 
-    val takeInts = results.get(4).getAsJsonObject.getAsJsonObject("selectedCallable")
+    val takeInts =
+      results.get(4).getAsJsonObject.getAsJsonObject("selectedCallable")
     assertEquals(takeInts.get("erasedJvmDescriptor").getAsString, "([I)I")
   }
 }

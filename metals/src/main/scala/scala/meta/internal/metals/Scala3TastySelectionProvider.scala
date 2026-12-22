@@ -350,7 +350,9 @@ final class Scala3TastySelectionProvider(
                     classpathEntries
                   )
                 val compilerOptionsHash =
-                  ScalaCallsiteSelectionEvidence.hashCompilerOptions(compilerOptions)
+                  ScalaCallsiteSelectionEvidence.hashCompilerOptions(
+                    compilerOptions
+                  )
                 val compilerProduct = ScalaCallsiteSelectionCompilerProduct(
                   buildTargetId = buildTargetId,
                   compilerVersion = scalaVersion,
@@ -452,7 +454,9 @@ final class Scala3TastySelectionProvider(
       targetBaseDir: Option[Path],
       limits: ScalaCallsiteSelectionEvidence.EffectiveLimits,
       cancelToken: CancelToken,
-  )(using ExecutionContext): Future[Seq[ScalaCallsiteSelectionDocumentResult]] = {
+  )(using
+      ExecutionContext
+  ): Future[Seq[ScalaCallsiteSelectionDocumentResult]] = {
     if (docs.isEmpty) return Future.successful(Seq.empty)
     val deadlineNanos = System.nanoTime() + limits.timeoutMs.toLong * 1000000L
     cancelToken.checkCanceled()
@@ -585,7 +589,13 @@ final class Scala3TastySelectionProvider(
                   val docsArr = new JsonArray()
                   val readySubmitted =
                     mutable.ArrayBuffer
-                      .empty[(Int, BatchDocumentInput, ScalaCallsiteSelectionCompilerProduct)]
+                      .empty[
+                        (
+                            Int,
+                            BatchDocumentInput,
+                            ScalaCallsiteSelectionCompilerProduct,
+                        )
+                      ]
 
                   var j = 0
                   while (j < submitted.size) {
@@ -618,16 +628,17 @@ final class Scala3TastySelectionProvider(
                           Some(docInput.verifiedSha256),
                         )
                     } else {
-                      val compilerProduct = ScalaCallsiteSelectionCompilerProduct(
-                        buildTargetId = buildTargetId,
-                        compilerVersion = scalaVersion,
-                        sourceSha256 = docInput.verifiedSha256,
-                        outputRoot = normOutputRoot,
-                        productPaths = productPaths,
-                        productSha256s = productSha256s,
-                        classpathHash = classpathHash,
-                        compilerOptionsHash = compilerOptionsHash,
-                      )
+                      val compilerProduct =
+                        ScalaCallsiteSelectionCompilerProduct(
+                          buildTargetId = buildTargetId,
+                          compilerVersion = scalaVersion,
+                          sourceSha256 = docInput.verifiedSha256,
+                          outputRoot = normOutputRoot,
+                          productPaths = productPaths,
+                          productSha256s = productSha256s,
+                          classpathHash = classpathHash,
+                          compilerOptionsHash = compilerOptionsHash,
+                        )
                       readySubmitted += ((origIdx, docInput, compilerProduct))
                       val docObj = new JsonObject()
                       docObj.addProperty("uri", docInput.docReq.uri)
@@ -693,7 +704,10 @@ final class Scala3TastySelectionProvider(
                         failAllSubmitted(st, reason)
                       case Right(responseJson)
                           if responseJson == null || responseJson.isEmpty =>
-                        failAllSubmitted("UNAVAILABLE", "EMPTY_PRODUCER_PAYLOAD")
+                        failAllSubmitted(
+                          "UNAVAILABLE",
+                          "EMPTY_PRODUCER_PAYLOAD",
+                        )
                       case Right(responseJson) =>
                         Try(
                           JsonParser.parseString(responseJson).getAsJsonObject
@@ -1017,7 +1031,8 @@ final class Scala3TastySelectionProvider(
       else {
         Right(
           IndexedSeq.tabulate(docCount) { idx =>
-            if (productBoundExceeded(idx)) Left(("UNAVAILABLE", "PRODUCT_BOUND"))
+            if (productBoundExceeded(idx))
+              Left(("UNAVAILABLE", "PRODUCT_BOUND"))
             else Right(matchedByDoc(idx).toList)
           }
         )
@@ -1123,19 +1138,23 @@ object Scala3TastySelectionProvider {
   ): Seq[String] = {
     val normWs = workspaceRoot.replace('\\', '/').stripSuffix("/")
     val normOut = outputRoot.replace('\\', '/').stripSuffix("/")
-    val cpDirs = classpathEntries.collect {
-      case entry
-          if entry != null && !entry.endsWith(".jar") && !entry.endsWith(
-            ".zip"
-          ) =>
-        entry.replace('\\', '/').stripSuffix("/")
-    }.filter { dir =>
-      dir.nonEmpty && (
-        dir == normOut ||
-          (normWs.nonEmpty && (dir == normWs || dir.startsWith(normWs + "/"))) ||
-          Try(Files.isDirectory(Paths.get(dir))).getOrElse(false)
-      )
-    }
+    val cpDirs = classpathEntries
+      .collect {
+        case entry
+            if entry != null && !entry.endsWith(".jar") && !entry.endsWith(
+              ".zip"
+            ) =>
+          entry.replace('\\', '/').stripSuffix("/")
+      }
+      .filter { dir =>
+        dir.nonEmpty && (
+          dir == normOut ||
+            (normWs.nonEmpty && (dir == normWs || dir.startsWith(
+              normWs + "/"
+            ))) ||
+            Try(Files.isDirectory(Paths.get(dir))).getOrElse(false)
+        )
+      }
     (Option(normOut).filter(_.nonEmpty).toSeq ++ cpDirs).distinct
       .sortBy(-_.length)
   }

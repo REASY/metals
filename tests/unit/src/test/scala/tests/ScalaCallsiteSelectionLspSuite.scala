@@ -426,7 +426,10 @@ class ScalaCallsiteSelectionLspSuite
         d0.results.get(1).selectedCallable.binaryOwner,
         "pilot/FirstLib$",
       )
-      assertEquals(d0.results.get(1).selectedCallable.erasedJvmDescriptor, "(II)I")
+      assertEquals(
+        d0.results.get(1).selectedCallable.erasedJvmDescriptor,
+        "(II)I",
+      )
 
       val d1 = result.documents.get(1)
       assertEquals(d1.uri, midPath.toURI.toString)
@@ -441,7 +444,10 @@ class ScalaCallsiteSelectionLspSuite
         d2.results.get(0).selectedCallable.binaryOwner,
         "pilot/FirstLib$",
       )
-      assertEquals(d2.results.get(0).selectedCallable.erasedJvmDescriptor, "(II)I")
+      assertEquals(
+        d2.results.get(0).selectedCallable.erasedJvmDescriptor,
+        "(II)I",
+      )
       assertEquals(d2.results.get(1).selectedCallable.isConstructor, true)
       assertEquals(
         d2.results.get(1).selectedCallable.binaryOwner,
@@ -540,40 +546,93 @@ class ScalaCallsiteSelectionLspSuite
       assertEquals(doc.results.size(), positions.size)
 
       // Default-argument calls resolve cleanly (not MULTIPLE_SELECTED_CALLABLES)
-      assertEquals(doc.results.get(0).status, "AVAILABLE", clues(doc.results.get(0)))
+      assertEquals(
+        doc.results.get(0).status,
+        "AVAILABLE",
+        clues(doc.results.get(0)),
+      )
       assertEquals(doc.results.get(0).selectedCallable.memberName, "greet")
-      assertEquals(doc.results.get(1).status, "AVAILABLE", clues(doc.results.get(1)))
+      assertEquals(
+        doc.results.get(1).status,
+        "AVAILABLE",
+        clues(doc.results.get(1)),
+      )
       assertEquals(doc.results.get(1).selectedCallable.memberName, "greet")
-      assertEquals(doc.results.get(2).status, "AVAILABLE", clues(doc.results.get(2)))
+      assertEquals(
+        doc.results.get(2).status,
+        "AVAILABLE",
+        clues(doc.results.get(2)),
+      )
       assertEquals(doc.results.get(2).selectedCallable.memberName, "greetGen")
 
       // Ordinary def returning a callable resolves to the def (not AMBIGUOUS)
-      assertEquals(doc.results.get(3).status, "AVAILABLE", clues(doc.results.get(3)))
+      assertEquals(
+        doc.results.get(3).status,
+        "AVAILABLE",
+        clues(doc.results.get(3)),
+      )
       assertEquals(doc.results.get(3).selectedCallable.memberName, "make")
-      assertEquals(doc.results.get(4).status, "AVAILABLE", clues(doc.results.get(4)))
+      assertEquals(
+        doc.results.get(4).status,
+        "AVAILABLE",
+        clues(doc.results.get(4)),
+      )
       assertEquals(doc.results.get(4).selectedCallable.memberName, "make")
-      assertEquals(doc.results.get(5).status, "AVAILABLE", clues(doc.results.get(5)))
+      assertEquals(
+        doc.results.get(5).status,
+        "AVAILABLE",
+        clues(doc.results.get(5)),
+      )
       assertEquals(doc.results.get(5).selectedCallable.memberName, "plainMake")
 
       // Positive controls: package-object val aliases, companion objects, and val/param functions still resolve to apply
-      assertEquals(doc.results.get(6).status, "AVAILABLE", clues(doc.results.get(6)))
+      assertEquals(
+        doc.results.get(6).status,
+        "AVAILABLE",
+        clues(doc.results.get(6)),
+      )
       assertEquals(doc.results.get(6).selectedCallable.memberName, "apply")
       assertEquals(doc.results.get(6).selectedCallable.isSyntheticApply, true)
-      assertEquals(doc.results.get(7).status, "AVAILABLE", clues(doc.results.get(7)))
+      assertEquals(
+        doc.results.get(7).status,
+        "AVAILABLE",
+        clues(doc.results.get(7)),
+      )
       assertEquals(doc.results.get(7).selectedCallable.memberName, "apply")
       assertEquals(doc.results.get(7).selectedCallable.isSyntheticApply, true)
-      assertEquals(doc.results.get(8).status, "AVAILABLE", clues(doc.results.get(8)))
+      assertEquals(
+        doc.results.get(8).status,
+        "AVAILABLE",
+        clues(doc.results.get(8)),
+      )
       assertEquals(doc.results.get(8).selectedCallable.memberName, "apply")
       assertEquals(doc.results.get(8).selectedCallable.isSyntheticApply, true)
-      assertEquals(doc.results.get(8).selectedCallable.binaryOwner, "pilot/Box$")
-      assertEquals(doc.results.get(9).status, "AVAILABLE", clues(doc.results.get(9)))
+      assertEquals(
+        doc.results.get(8).selectedCallable.binaryOwner,
+        "pilot/Box$",
+      )
+      assertEquals(
+        doc.results.get(9).status,
+        "AVAILABLE",
+        clues(doc.results.get(9)),
+      )
       assertEquals(doc.results.get(9).selectedCallable.memberName, "apply")
       assertEquals(doc.results.get(9).selectedCallable.isSyntheticApply, true)
-      assertEquals(doc.results.get(9).selectedCallable.binaryOwner, "scala/Function1")
-      assertEquals(doc.results.get(10).status, "AVAILABLE", clues(doc.results.get(10)))
+      assertEquals(
+        doc.results.get(9).selectedCallable.binaryOwner,
+        "scala/Function1",
+      )
+      assertEquals(
+        doc.results.get(10).status,
+        "AVAILABLE",
+        clues(doc.results.get(10)),
+      )
       assertEquals(doc.results.get(10).selectedCallable.memberName, "apply")
       assertEquals(doc.results.get(10).selectedCallable.isSyntheticApply, true)
-      assertEquals(doc.results.get(10).selectedCallable.binaryOwner, "scala/Function1")
+      assertEquals(
+        doc.results.get(10).selectedCallable.binaryOwner,
+        "scala/Function1",
+      )
     }
   }
 
@@ -884,7 +943,10 @@ class ScalaCallsiteSelectionLspSuite
       assertEquals(subRow.receiver.ownerSymbol, "demo/Sub#")
       assertEquals(subRow.receiver.binaryOwner, "demo/Sub")
       assertEquals(subRow.receiver.relationshipKind, "SUBTYPE")
-      assertEquals(subRow.receiver.supertypeChain.asScala.toList, List("demo/Sub#", "demo/Base#"))
+      assertEquals(
+        subRow.receiver.supertypeChain.asScala.toList,
+        List("demo/Sub#", "demo/Base#"),
+      )
 
       val fbRow = doc.results.get(2).selectedCallable
       assertEquals(fbRow.memberName, "compareTo")
@@ -974,7 +1036,10 @@ class ScalaCallsiteSelectionLspSuite
       val sel = row.selectedCallable
       assertEquals(sel.memberName, "map")
       assert(sel.receiver != null)
-      assert(!sel.receiver.ownerSymbol.contains("<repeated>"), clues(sel.receiver.ownerSymbol))
+      assert(
+        !sel.receiver.ownerSymbol.contains("<repeated>"),
+        clues(sel.receiver.ownerSymbol),
+      )
       assertEquals(sel.receiver.binaryOwner, "scala/collection/immutable/Seq")
 
       val errDoc = result.documents.get(1)
