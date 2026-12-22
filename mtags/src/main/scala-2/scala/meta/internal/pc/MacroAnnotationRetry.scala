@@ -93,6 +93,11 @@ private[pc] object MacroAnnotationRetry {
       settings.stopAfter.value.nonEmpty || settings.skip.value.nonEmpty
     ) None
     else {
+      // CompilerPlugins filters out the SemanticDB emitter but BSP can
+      // still require it. This run stops at typer and emits no SemanticDB.
+      // Keep every other required plugin, including on mixed option lists.
+      settings.require.value =
+        settings.require.value.filterNot(_ == "semanticdb")
       settings.outputDirs.setSingleOutput(
         new VirtualDirectory("(memory)", None)
       )

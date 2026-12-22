@@ -160,3 +160,28 @@ class ShadowedMacroAnnotationCallsiteSuite
     checkSelections(source, "scala/Predef.println(+1).")
   }
 }
+
+class SemanticdbMacroAnnotationCallsiteSuite
+    extends BaseMacroAnnotationCallsiteSuite {
+  override protected def scalacOptions(classpath: Seq[Path]): Seq[String] =
+    Seq("-Ymacro-annotations", "-Yrangepos", "-Xplugin-require:semanticdb")
+
+  test("filtered-semanticdb-plugin-does-not-block-typer") {
+    checkSelections(source, "scala/Predef.println(+1).")
+  }
+}
+
+class MissingPluginMacroAnnotationCallsiteSuite
+    extends BaseMacroAnnotationCallsiteSuite {
+  override protected def scalacOptions(classpath: Seq[Path]): Seq[String] =
+    Seq(
+      "-Ymacro-annotations",
+      "-Yrangepos",
+      "-Xplugin-require:semanticdb",
+      "-Xplugin-require:missing"
+    )
+
+  test("other-required-plugins-are-still-required") {
+    checkRejected(source)
+  }
+}
