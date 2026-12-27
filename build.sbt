@@ -813,6 +813,7 @@ lazy val metals = project
     ),
     Compile / resourceGenerators += packageJavaHeaderCompiler,
     Compile / resourceGenerators += packageScala3TastyBridge,
+    Compile / resourceGenerators += packageScala3101Driver,
     Compile / resourceGenerators += Def.task {
       val file =
         (Compile / managedResourceDirectories).value.head / "META-INF" / "metals-required-vm-options.txt"
@@ -1142,6 +1143,40 @@ lazy val packageJavaHeaderCompiler = Def.task {
   Seq(file)
 }
 
+// Keep the corrected driver isolated from the compiler used to build Metals.
+// TODO: After https://github.com/scala/scala3/pull/27933 merges and a
+// released presentation compiler includes it, update the 3.9.0 mapping and
+// Codehop warmup together. Verify close/reopen and outline recovery against
+// that release. Remove this subproject, generator and loader once no supported
+// target still selects the affected 3.10.1 presentation compiler.
+lazy val `scala3-pc-driver` = project
+  .in(file("scala3-pc-driver"))
+  .dependsOn(interfaces)
+  .settings(
+    scalaVersion := Scala3101Driver.version,
+    crossScalaVersions := Seq(Scala3101Driver.version),
+    publish / skip := true,
+    Compile / doc / sources := Seq.empty,
+    libraryDependencies ++= Seq(
+      "org.scala-lang" %% "scala3-compiler" % scalaVersion.value % Provided,
+      ("org.scala-lang" %% "scala3-presentation-compiler" % scalaVersion.value % Provided)
+        .classifier("sources")
+        .intransitive(),
+    ),
+    Compile / sourceGenerators += Scala3101Driver.source,
+    testFrameworks := List(TestFrameworks.MUnit),
+    libraryDependencies += "org.scalameta" %% "munit" % V.munit % Test,
+  )
+  .disablePlugins(ScalafixPlugin)
+
+lazy val packageScala3101Driver = Def.task {
+  val classes = (`scala3-pc-driver` / Compile / classDirectory).value
+  (`scala3-pc-driver` / Compile / compile).value
+  val out = (Compile / resourceManaged).value / "META-INF" / "metals" /
+    "pc" / Scala3101Driver.version / "CachingDriver.class"
+  IO.copyFile(classes / "dotty" / "tools" / "pc" / "CachingDriver.class", out)
+  Seq(out)
+}
 // Self-contained Scala 3.3.9-compiled TASTy inspection bridge with zero runtime
 // dependencies, packaged as a resource JAR for isolated per-target loading across
 // Scala 3.3.9, 3.7.4, 3.9.0, and newer Scala 3 compilers.

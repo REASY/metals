@@ -73,7 +73,8 @@ final class Embedded(
       .toNIO
   private val mdocs: TrieMap[String, URLClassLoader] =
     TrieMap.empty
-  private val presentationCompilers: TrieMap[String, URLClassLoader] =
+  private val presentationCompilers
+      : TrieMap[(String, Boolean), URLClassLoader] =
     TrieMap.empty
   private val scalaLibraries: TrieMap[String, List[Path]] =
     TrieMap.empty
@@ -131,9 +132,13 @@ final class Embedded(
   def presentationCompiler(
       mtags: MtagsBinaries
   ): PresentationCompiler = {
+    // The resolved compiler can differ from the project version. Never share
+    // the 3.10.1 repair with a vendor build that normalizes to the same key.
+    val repairDriver =
+      mtags.isScala3PresentationCompiler && mtags.scalaVersion == "3.10.1"
     val classloader = presentationCompilers.getOrElseUpdate(
-      ScalaVersions.dropVendorSuffix(mtags.scalaVersion),
-      newPresentationCompilerClassLoader(mtags),
+      (ScalaVersions.dropVendorSuffix(mtags.scalaVersion), repairDriver),
+      newPresentationCompilerClassLoader(mtags, repairDriver),
     )
 
     val presentationCompilerClassname =
@@ -227,14 +232,17 @@ final class Embedded(
   }
 
   private def newPresentationCompilerClassLoader(
-      mtags: MtagsBinaries
+      mtags: MtagsBinaries,
+      repairDriver: Boolean,
   ): URLClassLoader = {
     val allJars = mtags.jars.iterator
     val allURLs = allJars.map(_.toUri.toURL).toArray
     // Share classloader for a subset of types.
     val parent =
       new PresentationCompilerClassLoader(this.getClass.getClassLoader)
-    new URLClassLoader(allURLs, parent)
+    if (repairDriver)
+      new Scala3101CompilerClassLoader(allURLs, parent)
+    else new URLClassLoader(allURLs, parent)
   }
 
 }
