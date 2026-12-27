@@ -795,6 +795,9 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
         |  val h3 = BetaHelper.plainLift(42)
         |  val p1 = BetaHelper.Box(1)
         |  val p2 = fn(1)
+        |  val getter = BetaHelper.plainLift
+        |  def property(k: String) = sys.props(k)
+        |  def variable(k: String) = sys.env(k)
         |}
         |""".stripMargin
     val singleSource =
@@ -871,6 +874,9 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       posOfToken(betaSource, "BetaHelper.Box(1)", "Box"),
       posOfToken(betaSource, "val p2 = fn(1)", "fn"),
       posOfToken(betaSource, "runFnParam(f: Int => Int): Int = f(1)", "f(1)"),
+      posOfToken(betaSource, "val getter = BetaHelper.plainLift", "plainLift"),
+      posOfToken(betaSource, "sys.props(k)", "props"),
+      posOfToken(betaSource, "sys.env(k)", "env"),
     )
     val singlePositions = List(
       posOfToken(singleSource, "AlphaHelper.compute(5)", "compute")
@@ -1026,13 +1032,18 @@ class Scala3TastyCallsiteSelectionSuite extends BaseSuite {
       assertEquals(betaPosRes(7).selectedCallable.memberName, "checkLocal")
       assertEquals(betaPosRes(8).status, "AVAILABLE", clues(betaPosRes(8)))
       assertEquals(betaPosRes(8).selectedCallable.memberName, "checkGen")
-      // Bug B: synthetic .apply on ordinary DefDef resolves to the DefDef, not AMBIGUOUS
-      assertEquals(betaPosRes(9).status, "AVAILABLE", clues(betaPosRes(9)))
-      assertEquals(betaPosRes(9).selectedCallable.memberName, "lift")
-      assertEquals(betaPosRes(10).status, "AVAILABLE", clues(betaPosRes(10)))
-      assertEquals(betaPosRes(10).selectedCallable.memberName, "liftLocal")
-      assertEquals(betaPosRes(11).status, "AVAILABLE", clues(betaPosRes(11)))
-      assertEquals(betaPosRes(11).selectedCallable.memberName, "plainLift")
+      // The requested token names a parameterless producer. The arguments
+      // belong to apply on its result, including after type application.
+      List(9, 10, 11, 16, 17).foreach { i =>
+        val row = betaPosRes(i)
+        assertEquals(row.status, "AVAILABLE", clues(row))
+        assertEquals(row.selectedCallable.memberName, "apply")
+        assertEquals(row.selectedCallable.isSyntheticApply, true)
+        assert(
+          row.expressionRange.getEnd.getCharacter > row.tokenRange.getEnd.getCharacter
+        )
+      }
+      assertEquals(betaPosRes(15).selectedCallable.memberName, "plainLift")
       // Positive controls: companion object apply & val/param Function1.apply still resolve to apply
       assertEquals(betaPosRes(12).status, "AVAILABLE", clues(betaPosRes(12)))
       assertEquals(betaPosRes(12).selectedCallable.memberName, "apply")

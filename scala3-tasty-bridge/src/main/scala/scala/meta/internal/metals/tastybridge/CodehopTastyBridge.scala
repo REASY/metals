@@ -1627,20 +1627,6 @@ object CodehopTastyBridge {
           )
         }
 
-        def unwrapQualSymbol(q: Term): Symbol =
-          q match {
-            case TypeApply(fun, _) => unwrapQualSymbol(fun)
-            case _ => q.symbol
-          }
-
-        def isOrdinaryMethodDef(s: Symbol): Boolean =
-          s != Symbol.noSymbol &&
-            s.isDefDef &&
-            !s.flags.is(Flags.FieldAccessor) &&
-            !s.flags.is(Flags.CaseAccessor) &&
-            !s.flags.is(Flags.ParamAccessor) &&
-            !s.flags.is(Flags.Module)
-
         def markInsertedApplyQualifier(q: Term): Unit = {
           insertedApplyQualifiers.put(
             q.asInstanceOf[AnyRef],
@@ -1750,16 +1736,16 @@ object CodehopTastyBridge {
                     val isApplyName = sel.name == "apply"
                     val explicitNameSpan = explicitSelectNameSpan(sel)
                     val insertedApply = isApplyName && explicitNameSpan.isEmpty
-                    val qualIsOrdinaryDef =
-                      insertedApply && isOrdinaryMethodDef(
-                        unwrapQualSymbol(qual)
-                      )
+                    // In getter(args) the requested token belongs to both
+                    // the receiver and the inserted apply. Select the outer
+                    // application and suppress only its qualifier as a second
+                    // candidate. An unapplied getter remains a normal Select.
                     if (
                       !isSyntheticDefaultArgGetter(
                         sym,
                         sel,
                         app,
-                      ) && !qualIsOrdinaryDef
+                      )
                     ) {
                       val tokSpan =
                         if (insertedApply) qualifierTokenSpan(qual)
